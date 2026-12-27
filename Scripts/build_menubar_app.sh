@@ -110,10 +110,9 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-echo "==> Generating AppIcon.icns"
+echo "==> Generating AppIcon.icns from Resources/AppIcon.svg"
 ICONSET_DIR="$TMP_DIR/AppIcon.iconset"
-mkdir -p "$ICONSET_DIR"
-cp "$REPO_ROOT/Resources/AppIcon.appiconset/"*.png "$ICONSET_DIR/"
+swift "$REPO_ROOT/Scripts/render_svg_icon.swift" "$REPO_ROOT/Resources/AppIcon.svg" "$ICONSET_DIR"
 /usr/bin/iconutil -c icns "$ICONSET_DIR" -o "$RESOURCES_DIR/AppIcon.icns"
 
 echo "==> Ad-hoc signing $APP_BUNDLE"

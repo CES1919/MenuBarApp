@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="./Resources/AppIcon.svg" width="96" height="96" alt="MenuBarApp Icon" />
+
 # MenuBarApp
 
 **A lightweight, ultra-low-energy, zero-dependency native macOS menu bar system & battery monitor.**
@@ -113,7 +115,7 @@ bash Scripts/uninstall_menubar_app.sh
 | `Sources/ProcexpNetwork/` | Per-process IPv4/IPv6 socket inspection and IOKit system GPU utilization reader. |
 | `Sources/MonitorSmoke/` | Command-line smoke test verifying live system providers. |
 | `Tests/MonitorAppRegression/` | Standalone regression test suite. |
-| `Resources/AppIcon.appiconset/` | Source icon assets compiled into `AppIcon.icns`. |
+| `Resources/AppIcon.svg` | Vector master app icon rendered into `AppIcon.icns` at build time. |
 | `Scripts/` | Build, test, install, and uninstall shell scripts. |
 
 ---

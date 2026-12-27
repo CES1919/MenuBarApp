@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="./Resources/AppIcon.svg" width="96" height="96" alt="MenuBarApp Icon" />
+
 # MenuBarApp
 
 **轻量、超低功耗、零第三方依赖的原生 macOS 顶部菜单栏系统资源与电池监控应用。**
@@ -113,7 +115,7 @@ bash Scripts/uninstall_menubar_app.sh
 | `Sources/ProcexpNetwork/` | 单进程 IPv4/IPv6 Socket 枚举与 IOKit 系统 GPU 利用率采集。 |
 | `Sources/MonitorSmoke/` | 命令行实时系统采样冒烟验证工具。 |
 | `Tests/MonitorAppRegression/` | 独立回归测试套件。 |
-| `Resources/AppIcon.appiconset/` | 应用图标源资源（打包时转换为 `AppIcon.icns`）。 |
+| `Resources/AppIcon.svg` | 矢量应用图标源文件（构建时自动渲染并打包为 `AppIcon.icns`）。 |
 | `Scripts/` | 构建、测试、安装与卸载脚本。 |
 
 ---
