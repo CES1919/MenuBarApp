@@ -1,7 +1,7 @@
 //
 //  MonitorAppDelegate.swift
 //  Entry point, AppKit status item + popover controller, and settings window
-//  for the standalone ProcExpMonitor menu-bar agent.
+//  for the standalone MenuBarApp menu-bar agent.
 //
 
 import AppKit
@@ -10,7 +10,7 @@ import ProcexpModel
 import SwiftUI
 
 @main
-enum ProcExpMonitorEntry {
+enum MenuBarAppEntry {
     @MainActor
     static func main() {
         let app = NSApplication.shared
@@ -63,7 +63,7 @@ final class MonitorAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         if settingsWindow == nil {
             let hosting = NSHostingController(rootView: MonitorSettingsView().environment(model))
             let window = NSWindow(contentViewController: hosting)
-            window.title = "ProcExp Monitor Settings"
+            window.title = "MenuBarApp Settings"
             window.styleMask = [.titled, .closable, .miniaturizable]
             window.isReleasedWhenClosed = false
             window.delegate = self
@@ -77,12 +77,18 @@ final class MonitorAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
+
+    func windowWillClose(_ notification: Notification) {
+        if let window = notification.object as? NSWindow, window === settingsWindow {
+            settingsWindow = nil
+        }
+    }
 }
 
 // MARK: - Menu Bar Controller
 
 @MainActor
-final class MenuBarMonitorController: NSObject, NSMenuDelegate, NSPopoverDelegate {
+final class MenuBarMonitorController: NSObject, NSMenuDelegate, NSPopoverDelegate, NSViewToolTipOwner {
     private static let widgetHeight: CGFloat = 18
     private static let graphTileWidth: CGFloat = 24
     private static let batteryIconTileWidth: CGFloat = 24
@@ -95,6 +101,85 @@ final class MenuBarMonitorController: NSObject, NSMenuDelegate, NSPopoverDelegat
     private(set) var statusItem: NSStatusItem?
     private let menu = NSMenu()
     private let popover = NSPopover()
+    private var lastVisualSignature: MenuBarVisualSignature?
+    private var lastImageSize: NSSize = .zero
+    private var lastAccessibilityLabel: String?
+
+    private struct MetricVisualToken: Equatable {
+        var metric: MonitorMetric
+        var text: String
+        var loadLevel: MonitorLoadLevel?
+        var batteryFillSteps: Int
+        var batteryPowerState: BatteryPowerState?
+        var graphBars: [Int]
+    }
+
+    private struct MenuBarVisualSignature: Equatable {
+        var style: MonitorDisplayStyle
+        var colorize: Bool
+        var tiles: [MetricVisualToken]
+    }
+
+    private static let stackedLabelFont = NSFont.systemFont(ofSize: 7.5, weight: .bold)
+    private static let stackedValueFont = NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .semibold)
+    private static let stackedLabelSizes: [String: NSSize] = {
+        let attrs: [NSAttributedString.Key: Any] = [.font: stackedLabelFont]
+        var sizes: [String: NSSize] = [:]
+        for metric in MonitorMetric.allCases {
+            sizes[metric.shortLabel] = (metric.shortLabel as NSString).size(withAttributes: attrs)
+        }
+        return sizes
+    }()
+    private static let batteryFontSmall = makeRoundedBoldFont(6.6)
+    private static let batteryFontMedium = makeRoundedBoldFont(7.0)
+    private static let batteryFontLarge = makeRoundedBoldFont(7.3)
+
+    private enum BatteryGlyphTone: Hashable {
+        case darkInk
+        case lightInk
+        case unfilledDark
+        case unfilledLight
+    }
+
+    private struct BatterySymbolCacheKey: Hashable {
+        var name: String
+        var sizeDeciPt: Int
+        var tone: BatteryGlyphTone
+    }
+
+    private static var batterySymbolCache: [BatterySymbolCacheKey: NSImage] = [:]
+    private static let batterySymbolCacheLock = NSLock()
+
+    private static func cachedBatterySymbol(
+        name: String,
+        pointSize: CGFloat,
+        tone: BatteryGlyphTone,
+        color: NSColor
+    ) -> NSImage? {
+        let key = BatterySymbolCacheKey(
+            name: name,
+            sizeDeciPt: Int((pointSize * 10).rounded()),
+            tone: tone
+        )
+        batterySymbolCacheLock.lock()
+        if let cached = batterySymbolCache[key] {
+            batterySymbolCacheLock.unlock()
+            return cached
+        }
+        batterySymbolCacheLock.unlock()
+
+        guard let base = NSImage(systemSymbolName: name, accessibilityDescription: nil) else {
+            return nil
+        }
+        let config = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .black)
+            .applying(.init(hierarchicalColor: color))
+        let configured = base.withSymbolConfiguration(config) ?? base
+
+        batterySymbolCacheLock.lock()
+        batterySymbolCache[key] = configured
+        batterySymbolCacheLock.unlock()
+        return configured
+    }
 
     var onOpenActivityMonitor: (() -> Void)?
     var onOpenSettings: (() -> Void)?
@@ -139,38 +224,132 @@ final class MenuBarMonitorController: NSObject, NSMenuDelegate, NSPopoverDelegat
         let colorize = model.colorizePercentageValues
         let loadLevels = model.loadLevels
         let batteryInfo = model.batteryInfo
-        let paused = model.paused
-        let busiest = model.busiestProcess
 
+        let needsGraphHistory = (style != .valueOnly)
+        let maxBars = max(1, Int(Self.graphTileWidth - 2))
         var valuesByMetric: [MonitorMetric: [Double]] = [:]
         var latestByMetric: [MonitorMetric: Double?] = [:]
         for metric in metrics {
-            valuesByMetric[metric] = metric.values(in: model)
             latestByMetric[metric] = metric.latestValue(in: model)
+            if needsGraphHistory {
+                valuesByMetric[metric] = metric.isPercentage
+                    ? metric.recentValues(in: model, limit: maxBars)
+                    : metric.values(in: model)
+            }
         }
 
-        let image = Self.makeCompositeImage(
-            metrics: metrics,
+        let activeMetrics = metrics.isEmpty ? [.cpu] : metrics
+        let tiles: [MetricVisualToken] = activeMetrics.map { metric in
+            let latest = latestByMetric[metric] ?? nil
+            let resolvedLevel = loadLevels[metric] ?? metric.loadLevel(for: latest)
+            let bars: [Int]
+            if needsGraphHistory && !(metric == .battery && style != .graphAndValue) {
+                let series = valuesByMetric[metric] ?? []
+                let denom = metric.maximum(for: series)
+                let safeMax = denom.isFinite && denom > 0 ? denom : 1
+                bars = series.suffix(maxBars).map { sample in
+                    guard sample.isFinite else { return -1 }
+                    let clamped = min(max(sample, 0), safeMax) / safeMax
+                    return Int((clamped * 1000).rounded())
+                }
+            } else {
+                bars = []
+            }
+
+            if metric == .battery {
+                let pctText: String
+                let fillSteps: Int
+                if let latest, latest.isFinite {
+                    let clamped = max(0, min(100, latest))
+                    pctText = "\(Int(clamped.rounded()))"
+                    fillSteps = Int((clamped * 2).rounded())
+                } else {
+                    pctText = "—"
+                    fillSteps = -1
+                }
+                return MetricVisualToken(
+                    metric: metric,
+                    text: pctText,
+                    loadLevel: resolvedLevel,
+                    batteryFillSteps: fillSteps,
+                    batteryPowerState: batteryInfo.powerState,
+                    graphBars: bars
+                )
+            }
+
+            return MetricVisualToken(
+                metric: metric,
+                text: metric.compactReadout(latest),
+                loadLevel: resolvedLevel,
+                batteryFillSteps: -1,
+                batteryPowerState: nil,
+                graphBars: bars
+            )
+        }
+
+        let signature = MenuBarVisualSignature(
             style: style,
-            valuesByMetric: valuesByMetric,
-            latestByMetric: latestByMetric,
-            loadLevelsByMetric: loadLevels,
-            batteryInfo: batteryInfo,
-            colorizePercentageValues: colorize,
-            appearance: item.button?.effectiveAppearance
+            colorize: colorize,
+            tiles: tiles
         )
 
         if let button = item.button {
-            button.image = image
-            button.toolTip = multiTooltip(
-                metrics: metrics,
-                latestByMetric: latestByMetric,
-                batteryInfo: batteryInfo,
-                busiest: busiest,
-                paused: paused
-            )
-            button.setAccessibilityLabel(accessibilityLabel(for: metrics, batteryInfo: batteryInfo))
+            if signature != lastVisualSignature || button.image == nil {
+                // Leave `appearance` nil so the NSImage drawing handler resolves
+                // `NSAppearance.currentDrawing()` dynamically per display & theme.
+                let image = Self.makeCompositeImage(
+                    metrics: metrics,
+                    style: style,
+                    valuesByMetric: valuesByMetric,
+                    latestByMetric: latestByMetric,
+                    loadLevelsByMetric: loadLevels,
+                    batteryInfo: batteryInfo,
+                    colorizePercentageValues: colorize,
+                    appearance: nil
+                )
+                button.image = image
+                lastVisualSignature = signature
+
+                if image.size != lastImageSize {
+                    button.removeAllToolTips()
+                    let tipRect = NSRect(
+                        x: 0,
+                        y: 0,
+                        width: image.size.width,
+                        height: max(button.bounds.height, 22)
+                    )
+                    button.addToolTip(tipRect, owner: self, userData: nil)
+                    lastImageSize = image.size
+                }
+
+                let axLabel = accessibilityLabel(for: metrics, batteryInfo: batteryInfo)
+                if axLabel != lastAccessibilityLabel {
+                    button.setAccessibilityLabel(axLabel)
+                    lastAccessibilityLabel = axLabel
+                }
+            }
         }
+    }
+
+    func view(
+        _ view: NSView,
+        stringForToolTip tag: NSView.ToolTipTag,
+        point: NSPoint,
+        userData data: UnsafeMutableRawPointer?
+    ) -> String {
+        guard let model else { return "" }
+        let metrics = model.metrics
+        var latestByMetric: [MonitorMetric: Double?] = [:]
+        for metric in metrics {
+            latestByMetric[metric] = metric.latestValue(in: model)
+        }
+        return multiTooltip(
+            metrics: metrics,
+            latestByMetric: latestByMetric,
+            batteryInfo: model.batteryInfo,
+            busiest: model.busiestProcess,
+            paused: model.paused
+        )
     }
 
     private func ensureStatusItem() -> NSStatusItem {
@@ -178,7 +357,7 @@ final class MenuBarMonitorController: NSObject, NSMenuDelegate, NSPopoverDelegat
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.menu = nil
         if let button = item.button {
-            button.setAccessibilityIdentifier("procexp-monitor-status-item")
+            button.setAccessibilityIdentifier("menubarapp-status-item")
             button.imageScaling = .scaleNone
             button.target = self
             button.action = #selector(statusItemClicked(_:))
@@ -420,13 +599,22 @@ final class MenuBarMonitorController: NSObject, NSMenuDelegate, NSPopoverDelegat
         }
     }
 
-    private static func roundedBoldFont(_ size: CGFloat) -> NSFont {
+    private static func makeRoundedBoldFont(_ size: CGFloat) -> NSFont {
         let base = NSFont.systemFont(ofSize: size, weight: .bold)
         if let descriptor = base.fontDescriptor.withDesign(.rounded),
            let rounded = NSFont(descriptor: descriptor, size: size) {
             return rounded
         }
         return base
+    }
+
+    private static func roundedBoldFont(_ size: CGFloat) -> NSFont {
+        switch size {
+        case 6.6: return batteryFontSmall
+        case 7.0: return batteryFontMedium
+        case 7.3: return batteryFontLarge
+        default: return makeRoundedBoldFont(size)
+        }
     }
 
     /// Draws a 1:1 macOS ControlCenter native-sized battery icon (`22.5 × 10.6 pt`
@@ -506,12 +694,13 @@ final class MenuBarMonitorController: NSObject, NSMenuDelegate, NSPopoverDelegat
         borderColor.setFill()
         capPath.fill()
 
-        let (fillColor, filledTextColor) = batteryFillAndTextColors(
+        let (fillColor, filledTextColor, filledTone) = batteryFillAndTextColors(
             powerState: powerState,
             loadLevel: loadLevel,
             colorize: colorize,
             isDark: isDark
         )
+        let unfilledTone: BatteryGlyphTone = isDark ? .unfilledDark : .unfilledLight
 
         let inner = outerBodyRect.insetBy(dx: 1.5, dy: 1.5)
         let innerPath = NSBezierPath(roundedRect: inner, xRadius: 1.5, yRadius: 1.5)
@@ -548,36 +737,37 @@ final class MenuBarMonitorController: NSObject, NSMenuDelegate, NSPopoverDelegat
 
         let fontSize: CGFloat = (text.count >= 3 && symbolName != nil) ? 6.6 : (text.count >= 3 ? 7.0 : 7.3)
         let font = roundedBoldFont(fontSize)
+        let textSize = (text as NSString).size(withAttributes: [.font: font])
+        let iconSide: CGFloat = symbolName != nil ? (text.count >= 3 ? 5.0 : 5.5) : 0
+        let spacing: CGFloat = symbolName != nil ? 0.4 : 0
+        let totalWidth = iconSide + spacing + textSize.width
+        let contentX = outerBodyRect.midX - totalWidth / 2.0
+        let iconRect = NSRect(
+            x: contentX,
+            y: outerBodyRect.midY - iconSide / 2.0,
+            width: iconSide,
+            height: iconSide
+        )
+        let textPoint = NSPoint(
+            x: contentX + iconSide + spacing,
+            y: outerBodyRect.midY - textSize.height / 2.0
+        )
 
-        let drawInteriorContent: (NSColor) -> Void = { contentColor in
+        let drawInteriorContent: (NSColor, BatteryGlyphTone) -> Void = { contentColor, tone in
+            if let symbolName,
+               let configured = cachedBatterySymbol(
+                   name: symbolName,
+                   pointSize: iconSide,
+                   tone: tone,
+                   color: contentColor
+               ) {
+                configured.draw(in: iconRect)
+            }
+
             let attrs: [NSAttributedString.Key: Any] = [
                 .font: font,
                 .foregroundColor: contentColor,
             ]
-            let textSize = (text as NSString).size(withAttributes: attrs)
-            let iconSide: CGFloat = symbolName != nil ? (text.count >= 3 ? 5.0 : 5.5) : 0
-            let spacing: CGFloat = symbolName != nil ? 0.4 : 0
-            let totalWidth = iconSide + spacing + textSize.width
-            let contentX = outerBodyRect.midX - totalWidth / 2.0
-
-            if let symbolName,
-               let base = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil) {
-                let config = NSImage.SymbolConfiguration(pointSize: iconSide, weight: .black)
-                    .applying(.init(hierarchicalColor: contentColor))
-                let configured = base.withSymbolConfiguration(config) ?? base
-                let iconRect = NSRect(
-                    x: contentX,
-                    y: outerBodyRect.midY - iconSide / 2.0,
-                    width: iconSide,
-                    height: iconSide
-                )
-                configured.draw(in: iconRect)
-            }
-
-            let textPoint = NSPoint(
-                x: contentX + iconSide + spacing,
-                y: outerBodyRect.midY - textSize.height / 2.0
-            )
             (text as NSString).draw(at: textPoint, withAttributes: attrs)
         }
 
@@ -592,7 +782,7 @@ final class MenuBarMonitorController: NSObject, NSMenuDelegate, NSPopoverDelegat
         if unfilledClip.width > 0 {
             NSGraphicsContext.saveGraphicsState()
             NSBezierPath(rect: unfilledClip).addClip()
-            drawInteriorContent(unfilledTextColor)
+            drawInteriorContent(unfilledTextColor, unfilledTone)
             NSGraphicsContext.restoreGraphicsState()
         }
 
@@ -606,7 +796,7 @@ final class MenuBarMonitorController: NSObject, NSMenuDelegate, NSPopoverDelegat
             )
             NSGraphicsContext.saveGraphicsState()
             NSBezierPath(rect: filledClip).addClip()
-            drawInteriorContent(filledTextColor)
+            drawInteriorContent(filledTextColor, filledTone)
             NSGraphicsContext.restoreGraphicsState()
         }
     }
@@ -616,15 +806,15 @@ final class MenuBarMonitorController: NSObject, NSMenuDelegate, NSPopoverDelegat
         loadLevel: MonitorLoadLevel?,
         colorize: Bool,
         isDark: Bool
-    ) -> (fill: NSColor, text: NSColor) {
+    ) -> (fill: NSColor, text: NSColor, tone: BatteryGlyphTone) {
         let darkInk = NSColor(white: 0.06, alpha: 0.96)
         let lightInk = NSColor(white: 1.0, alpha: 0.98)
 
         guard colorize else {
             if isDark {
-                return (NSColor(white: 0.90, alpha: 0.94), darkInk)
+                return (NSColor(white: 0.90, alpha: 0.94), darkInk, .darkInk)
             } else {
-                return (NSColor(white: 0.18, alpha: 0.88), lightInk)
+                return (NSColor(white: 0.18, alpha: 0.88), lightInk, .lightInk)
             }
         }
 
@@ -632,14 +822,14 @@ final class MenuBarMonitorController: NSObject, NSMenuDelegate, NSPopoverDelegat
             let green = isDark
                 ? NSColor(srgbRed: 48 / 255, green: 209 / 255, blue: 88 / 255, alpha: 1)
                 : NSColor(srgbRed: 44 / 255, green: 194 / 255, blue: 83 / 255, alpha: 1)
-            return (green, darkInk)
+            return (green, darkInk, .darkInk)
         }
 
         if powerState == .pluggedNotCharging {
             let amber = isDark
                 ? NSColor(srgbRed: 255 / 255, green: 196 / 255, blue: 18 / 255, alpha: 1)
                 : NSColor(srgbRed: 240 / 255, green: 178 / 255, blue: 12 / 255, alpha: 1)
-            return (amber, darkInk)
+            return (amber, darkInk, .darkInk)
         }
 
         switch loadLevel ?? .normal {
@@ -647,22 +837,22 @@ final class MenuBarMonitorController: NSObject, NSMenuDelegate, NSPopoverDelegat
             let red = isDark
                 ? NSColor(srgbRed: 255 / 255, green: 69 / 255, blue: 58 / 255, alpha: 1)
                 : NSColor(srgbRed: 220 / 255, green: 38 / 255, blue: 38 / 255, alpha: 1)
-            return (red, lightInk)
+            return (red, lightInk, .lightInk)
         case .high:
             let orange = isDark
                 ? NSColor(srgbRed: 255 / 255, green: 159 / 255, blue: 10 / 255, alpha: 1)
                 : NSColor(srgbRed: 242 / 255, green: 138 / 255, blue: 8 / 255, alpha: 1)
-            return (orange, darkInk)
+            return (orange, darkInk, .darkInk)
         case .moderate:
             let yellow = isDark
                 ? NSColor(srgbRed: 255 / 255, green: 214 / 255, blue: 10 / 255, alpha: 1)
                 : NSColor(srgbRed: 240 / 255, green: 192 / 255, blue: 8 / 255, alpha: 1)
-            return (yellow, darkInk)
+            return (yellow, darkInk, .darkInk)
         case .normal, .unavailable:
             let green = isDark
                 ? NSColor(srgbRed: 48 / 255, green: 209 / 255, blue: 88 / 255, alpha: 1)
                 : NSColor(srgbRed: 44 / 255, green: 194 / 255, blue: 83 / 255, alpha: 1)
-            return (green, darkInk)
+            return (green, darkInk, .darkInk)
         }
     }
 
@@ -674,15 +864,15 @@ final class MenuBarMonitorController: NSObject, NSMenuDelegate, NSPopoverDelegat
         centered: Bool = false
     ) {
         let labelAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 7.5, weight: .bold),
+            .font: stackedLabelFont,
             .foregroundColor: NSColor.labelColor,
         ]
         let valueAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .semibold),
+            .font: stackedValueFont,
             .foregroundColor: valueColor,
         ]
 
-        let labelSize = (label as NSString).size(withAttributes: labelAttrs)
+        let labelSize = stackedLabelSizes[label] ?? (label as NSString).size(withAttributes: labelAttrs)
         let labelWidth = min(labelSize.width, rect.width)
         let labelX = centered
             ? rect.minX + (rect.width - labelWidth) / 2
@@ -778,7 +968,9 @@ final class MenuBarMonitorController: NSObject, NSMenuDelegate, NSPopoverDelegat
     private func showPopover(relativeTo button: NSStatusBarButton) {
         guard let model else { return }
         model.beginPopoverSession()
-        Task { await model.sampleOnce(includeProcesses: true) }
+        if model.systemHistoryTimestamps.isEmpty {
+            Task { await model.sampleOnce(includeProcesses: false) }
+        }
 
         let rootView = MonitorSummaryPopoverView(
             onOpenActivityMonitor: { [weak self] in
@@ -923,7 +1115,7 @@ final class MenuBarMonitorController: NSObject, NSMenuDelegate, NSPopoverDelegat
 
         menu.addItem(.separator())
 
-        let quitItem = NSMenuItem(title: "Quit ProcExp Monitor", action: #selector(quit), keyEquivalent: "q")
+        let quitItem = NSMenuItem(title: "Quit MenuBarApp", action: #selector(quit), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
     }
@@ -1094,6 +1286,6 @@ final class MenuBarMonitorController: NSObject, NSMenuDelegate, NSPopoverDelegat
             }
             return metric.title
         }.joined(separator: ", ")
-        return "ProcExp Monitor menu bar widget (\(names))"
+        return "MenuBarApp menu bar widget (\(names))"
     }
 }

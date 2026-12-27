@@ -5,13 +5,13 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
 SCRATCH_PATH="$REPO_ROOT/build/clt-spm"
-APP_BUNDLE="$REPO_ROOT/build/ProcExpMonitor.app"
+APP_BUNDLE="$REPO_ROOT/build/MenuBarApp.app"
 CONTENTS_DIR="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
-EXECUTABLE_PATH="$MACOS_DIR/ProcExpMonitor"
+EXECUTABLE_PATH="$MACOS_DIR/MenuBarApp"
 
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/procexp-monitor-build.XXXXXX")"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/menubarapp-build.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 SDK_FLAGS=()
@@ -21,9 +21,15 @@ if [[ -d "$CLT_265_SDK" ]]; then
     SDK_FLAGS=(-sdk "$CLT_265_SDK")
 fi
 
-echo "==> Building SwiftPM packages ($SCRATCH_PATH)"
-swift build --scratch-path "$SCRATCH_PATH"
-BIN_DIR="$(swift build --scratch-path "$SCRATCH_PATH" --show-bin-path)"
+BUILD_CONFIG="${BUILD_CONFIG:-release}"
+SWIFTC_OPT_FLAGS=(-O)
+if [[ "$BUILD_CONFIG" == "debug" ]]; then
+    SWIFTC_OPT_FLAGS=(-Onone -g)
+fi
+
+echo "==> Building SwiftPM packages ($SCRATCH_PATH, config=$BUILD_CONFIG)"
+swift build -c "$BUILD_CONFIG" --scratch-path "$SCRATCH_PATH"
+BIN_DIR="$(swift build -c "$BUILD_CONFIG" --scratch-path "$SCRATCH_PATH" --show-bin-path)"
 ARCH="$(uname -m)"
 TARGET="${ARCH}-apple-macos14.0"
 
@@ -40,13 +46,19 @@ done
 rm -rf "$APP_BUNDLE"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
-echo "==> Compiling ProcExpMonitor executable"
+MODULE_INCLUDE_FLAGS=(-I "$BIN_DIR")
+if [[ -d "$BIN_DIR/Modules" ]]; then
+    MODULE_INCLUDE_FLAGS+=(-I "$BIN_DIR/Modules")
+fi
+
+echo "==> Compiling MenuBarApp executable ($BUILD_CONFIG)"
 xcrun swiftc \
     "${SDK_FLAGS[@]}" \
+    "${SWIFTC_OPT_FLAGS[@]}" \
     -target "$TARGET" \
     -parse-as-library \
-    -module-name ProcExpMonitor \
-    -I "$BIN_DIR" \
+    -module-name MenuBarApp \
+    "${MODULE_INCLUDE_FLAGS[@]}" \
     "${SOURCES[@]}" \
     "${LIB_FLAGS[@]}" \
     -framework AppKit \
@@ -65,17 +77,17 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleDisplayName</key>
-    <string>ProcExp Monitor</string>
+    <string>MenuBarApp</string>
     <key>CFBundleExecutable</key>
-    <string>ProcExpMonitor</string>
+    <string>MenuBarApp</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
-    <string>com.sysinternals.procexpmac.monitor</string>
+    <string>com.menubarapp.monitor</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>ProcExp Monitor</string>
+    <string>MenuBarApp</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>

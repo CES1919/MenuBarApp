@@ -5,10 +5,10 @@ let package = Package(
     name: "MenuBarApp",
     platforms: [.macOS(.v14)],
     products: [
-        .library(name: "ProcexpModel", targets: ["ProcexpModel"]),
-        .library(name: "ProcexpSampling", targets: ["ProcexpSampling"]),
-        .library(name: "ProcexpNetwork", targets: ["ProcexpNetwork"]),
-        .library(name: "ProcexpGraphs", targets: ["ProcexpGraphs"]),
+        .library(name: "ProcexpModel", type: .static, targets: ["ProcexpModel"]),
+        .library(name: "ProcexpSampling", type: .static, targets: ["ProcexpSampling"]),
+        .library(name: "ProcexpNetwork", type: .static, targets: ["ProcexpNetwork"]),
+        .library(name: "ProcexpGraphs", type: .static, targets: ["ProcexpGraphs"]),
         .executable(name: "MonitorSmoke", targets: ["MonitorSmoke"]),
     ],
     targets: [

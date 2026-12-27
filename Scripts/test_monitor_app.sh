@@ -4,7 +4,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-TEST_DIR="$(mktemp -d "${TMPDIR:-/tmp}/procexp-monitor-tests.XXXXXX")"
+TEST_DIR="$(mktemp -d "${TMPDIR:-/tmp}/menubarapp-tests.XXXXXX")"
 trap 'rm -rf "$TEST_DIR"' EXIT
 
 SDK_FLAGS=()
@@ -30,16 +30,21 @@ for lib in ProcexpModel ProcexpGraphs ProcexpNetwork ProcexpSampling; do
     LIB_FLAGS+=("$BIN_DIR/lib${lib}.a")
 done
 
+MODULE_INCLUDE_FLAGS=(-I "$BIN_DIR")
+if [[ -d "$BIN_DIR/Modules" ]]; then
+    MODULE_INCLUDE_FLAGS+=(-I "$BIN_DIR/Modules")
+fi
+
 xcrun swiftc \
     "${SDK_FLAGS[@]}" \
     -target "$TARGET" \
     -emit-library \
     -emit-module \
-    -emit-module-path "$TEST_DIR/ProcExpMonitor.swiftmodule" \
+    -emit-module-path "$TEST_DIR/MenuBarApp.swiftmodule" \
     -enable-testing \
     -parse-as-library \
-    -module-name ProcExpMonitor \
-    -I "$BIN_DIR" \
+    -module-name MenuBarApp \
+    "${MODULE_INCLUDE_FLAGS[@]}" \
     "${SOURCES[@]}" \
     "${LIB_FLAGS[@]}" \
     -framework AppKit \
@@ -47,17 +52,17 @@ xcrun swiftc \
     -framework IOKit \
     -framework Metal \
     -framework ApplicationServices \
-    -Xlinker -install_name -Xlinker "@rpath/libProcExpMonitor.dylib" \
-    -o "$TEST_DIR/libProcExpMonitor.dylib"
+    -Xlinker -install_name -Xlinker "@rpath/libMenuBarApp.dylib" \
+    -o "$TEST_DIR/libMenuBarApp.dylib"
 
 xcrun swiftc \
     "${SDK_FLAGS[@]}" \
     -target "$TARGET" \
     -parse-as-library \
     -I "$TEST_DIR" \
-    -I "$BIN_DIR" \
+    "${MODULE_INCLUDE_FLAGS[@]}" \
     "$REPO_ROOT/Tests/MonitorAppRegression/MonitorAppRegression.swift" \
-    "$TEST_DIR/libProcExpMonitor.dylib" \
+    "$TEST_DIR/libMenuBarApp.dylib" \
     -Xlinker -rpath -Xlinker "$TEST_DIR" \
     -o "$TEST_DIR/MonitorAppRegression"
 

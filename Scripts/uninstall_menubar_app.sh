@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-LABEL="com.sysinternals.procexpmac.monitor"
-INSTALL_APP="/Applications/ProcExpMonitor.app"
+LABEL="com.menubarapp.monitor"
+INSTALL_APP="/Applications/MenuBarApp.app"
 PLIST_PATH="$HOME/Library/LaunchAgents/$LABEL.plist"
 DOMAIN="gui/$(id -u)"
 
@@ -14,11 +14,11 @@ if [[ -f "$PLIST_PATH" ]]; then
     echo "Removed $PLIST_PATH"
 fi
 
-pkill -x ProcExpMonitor 2>/dev/null || true
+pkill -x MenuBarApp 2>/dev/null || true
 
 if [[ -d "$INSTALL_APP" ]]; then
     rm -rf "$INSTALL_APP"
     echo "Removed $INSTALL_APP"
 fi
 
-echo "==> ProcExpMonitor uninstalled"
+echo "==> MenuBarApp uninstalled"

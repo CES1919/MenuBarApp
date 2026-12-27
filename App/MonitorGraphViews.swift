@@ -1,7 +1,7 @@
 //
 //  MonitorGraphViews.swift
 //  SwiftUI Popover dashboard (Summary graphs + click-to-expand ranked top
-//  processes + battery telemetry) and Settings window for ProcExpMonitor.
+//  processes + battery telemetry) and Settings window for MenuBarApp.
 //
 
 import AppKit
@@ -31,7 +31,8 @@ private final class MonitorProcessIconCache {
         if cache.count >= 512 {
             cache.removeAll(keepingCapacity: true)
         }
-        let image = NSWorkspace.shared.icon(forFile: key)
+        let rawImage = NSWorkspace.shared.icon(forFile: key)
+        let image = (rawImage.copy() as? NSImage) ?? rawImage
         image.size = NSSize(width: 16, height: 16)
         cache[key] = image
         return image
@@ -735,9 +736,14 @@ private struct MonitorHoverableGraph: View {
                 }
                 switch phase {
                 case .active(let point):
-                    hoverIndex = index(forX: point.x, width: geo.size.width)
+                    let next = index(forX: point.x, width: geo.size.width)
+                    if hoverIndex != next {
+                        hoverIndex = next
+                    }
                 case .ended:
-                    hoverIndex = nil
+                    if hoverIndex != nil {
+                        hoverIndex = nil
+                    }
                 }
             }
             .onChange(of: hoverDisabled) { _, disabled in
@@ -759,7 +765,7 @@ private struct MonitorHoverableGraph: View {
     }
 
     private var tooltipWidth: CGFloat {
-        (consumerLabel == "Top" || consumerLabel == "Top Power") ? 156 : 230
+        (consumerLabel == "Top" || consumerLabel == "Top Power" || consumerLabel == "Top Disk I/O") ? 164 : 230
     }
 
     private func tooltipCenter(x: CGFloat, size: CGSize) -> CGPoint {

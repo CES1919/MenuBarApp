@@ -10,10 +10,18 @@ import ProcexpModel
 
 public final class LibprocDataProvider: ProcessDataProviding, Sendable {
     private let cpuTracker = CPUDeltaTracker()
+    private let coordinator = SnapshotCoordinator()
     private let memoryTotal: UInt64
+    private let includeFileDescriptorCounts: Bool
+    private let resolveBundleMetadata: Bool
 
-    public init() {
+    public init(
+        includeFileDescriptorCounts: Bool = false,
+        resolveBundleMetadata: Bool = false
+    ) {
         self.memoryTotal = Libproc.physicalMemory()
+        self.includeFileDescriptorCounts = includeFileDescriptorCounts
+        self.resolveBundleMetadata = resolveBundleMetadata
     }
 
     public var capabilities: ProviderCapabilities {
@@ -22,18 +30,33 @@ public final class LibprocDataProvider: ProcessDataProviding, Sendable {
 
     public func snapshots(interval: TimeInterval) -> AsyncStream<ProcessSnapshot> {
         let tracker = cpuTracker
+        let coordinator = self.coordinator
         let memoryTotal = self.memoryTotal
+        let includeFDs = self.includeFileDescriptorCounts
+        let resolveMeta = self.resolveBundleMetadata
         return AsyncStream { continuation in
             let task = Task {
                 await tracker.reset()
                 continuation.yield(
-                    await Self.sample(interval: interval, tracker: tracker, memoryTotal: memoryTotal)
+                    await coordinator.snapshot(
+                        interval: interval,
+                        tracker: tracker,
+                        memoryTotal: memoryTotal,
+                        includeFileDescriptorCounts: includeFDs,
+                        resolveBundleMetadata: resolveMeta
+                    )
                 )
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
                     if Task.isCancelled { break }
                     continuation.yield(
-                        await Self.sample(interval: interval, tracker: tracker, memoryTotal: memoryTotal)
+                        await coordinator.snapshot(
+                            interval: interval,
+                            tracker: tracker,
+                            memoryTotal: memoryTotal,
+                            includeFileDescriptorCounts: includeFDs,
+                            resolveBundleMetadata: resolveMeta
+                        )
                     )
                 }
                 continuation.finish()
@@ -43,19 +66,35 @@ public final class LibprocDataProvider: ProcessDataProviding, Sendable {
     }
 
     public func snapshot() async -> ProcessSnapshot {
-        await Self.sample(interval: 0, tracker: cpuTracker, memoryTotal: memoryTotal)
+        await coordinator.snapshot(
+            interval: 0,
+            tracker: cpuTracker,
+            memoryTotal: memoryTotal,
+            includeFileDescriptorCounts: includeFileDescriptorCounts,
+            resolveBundleMetadata: resolveBundleMetadata
+        )
+    }
+
+    fileprivate struct PathCacheEntry: Sendable {
+        var name: String
+        var comm: String
+        var path: String
     }
 
     private struct BuiltRecord {
         var record: ProcessRecord
         var ppid: pid_t
+        var pathCacheEntry: PathCacheEntry?
     }
 
-    private static func sample(
+    fileprivate static func sample(
         interval: TimeInterval,
         tracker: CPUDeltaTracker,
-        memoryTotal: UInt64
-    ) async -> ProcessSnapshot {
+        memoryTotal: UInt64,
+        includeFileDescriptorCounts: Bool,
+        resolveBundleMetadata: Bool,
+        previousPaths: [ProcessID: PathCacheEntry]
+    ) async -> (snapshot: ProcessSnapshot, nextPaths: [ProcessID: PathCacheEntry]) {
         let myUID = getuid()
         let pids = Libproc.allPIDs()
 
@@ -63,19 +102,31 @@ public final class LibprocDataProvider: ProcessDataProviding, Sendable {
         var pidToID: [pid_t: ProcessID] = [:]
         var ppids: [ProcessID: pid_t] = [:]
         var cpuTimes: [ProcessID: UInt64] = [:]
+        var nextPaths: [ProcessID: PathCacheEntry] = [:]
 
         records.reserveCapacity(pids.count)
         pidToID.reserveCapacity(pids.count)
+        nextPaths.reserveCapacity(pids.count)
 
         var totalThreads = 0
         var totalFDs = 0
 
         for pid in pids {
-            guard let built = buildRecord(pid: pid, myUID: myUID) else { continue }
-            records[built.record.id] = built.record
-            pidToID[pid] = built.record.id
-            ppids[built.record.id] = built.ppid
-            cpuTimes[built.record.id] = built.record.cpuTime
+            guard let built = buildRecord(
+                pid: pid,
+                myUID: myUID,
+                includeFileDescriptorCounts: includeFileDescriptorCounts,
+                resolveBundleMetadata: resolveBundleMetadata,
+                previousPaths: previousPaths
+            ) else { continue }
+            let id = built.record.id
+            records[id] = built.record
+            pidToID[pid] = id
+            ppids[id] = built.ppid
+            cpuTimes[id] = built.record.cpuTime
+            if let entry = built.pathCacheEntry {
+                nextPaths[id] = entry
+            }
             totalThreads += built.record.threadCount
             totalFDs += built.record.fileDescriptorCount ?? 0
         }
@@ -112,7 +163,7 @@ public final class LibprocDataProvider: ProcessDataProviding, Sendable {
             handleCount: totalFDs
         )
 
-        return ProcessSnapshot(
+        let snapshot = ProcessSnapshot(
             timestamp: Date(),
             interval: interval,
             processes: records,
@@ -120,11 +171,23 @@ public final class LibprocDataProvider: ProcessDataProviding, Sendable {
             children: children,
             system: system
         )
+        return (snapshot, nextPaths)
     }
 
-    private static func buildRecord(pid: pid_t, myUID: uid_t) -> BuiltRecord? {
+    private static func buildRecord(
+        pid: pid_t,
+        myUID: uid_t,
+        includeFileDescriptorCounts: Bool,
+        resolveBundleMetadata: Bool,
+        previousPaths: [ProcessID: PathCacheEntry]
+    ) -> BuiltRecord? {
         guard let bsd = Libproc.bsdInfo(pid) else {
-            return buildShortRecord(pid: pid, myUID: myUID)
+            return buildShortRecord(
+                pid: pid,
+                myUID: myUID,
+                includeFileDescriptorCounts: includeFileDescriptorCounts,
+                resolveBundleMetadata: resolveBundleMetadata
+            )
         }
 
         let startSeconds = bsd.pbi_start_tvsec
@@ -136,11 +199,25 @@ public final class LibprocDataProvider: ProcessDataProviding, Sendable {
         let uid = bsd.pbi_uid
         let ppid = pid_t(bitPattern: bsd.pbi_ppid)
 
-        let path = Libproc.path(pid)
-        var name = Libproc.name(pid)
-        if name.isEmpty { name = Libproc.fixedChars(bsd.pbi_name) }
-        if name.isEmpty { name = Libproc.fixedChars(bsd.pbi_comm) }
+        let bsdName = Libproc.fixedChars(bsd.pbi_name)
+        let bsdComm = Libproc.fixedChars(bsd.pbi_comm)
+
+        let path: String?
+        if startSeconds > 0,
+           let cached = previousPaths[procID],
+           cached.name == bsdName,
+           cached.comm == bsdComm {
+            path = cached.path
+        } else {
+            path = Libproc.path(pid)
+        }
+
+        // `proc_name(pid)` in Darwin's libproc re-issues `PROC_PIDTBSDINFO` just to read
+        // `pbi_name` / `pbi_comm`, which we already hold in `bsd`.
+        var name = bsdName
+        if name.isEmpty { name = bsdComm }
         if name.isEmpty, let path { name = (path as NSString).lastPathComponent }
+        if name.isEmpty { name = Libproc.name(pid) }
         if name.isEmpty { name = "pid \(pid)" }
 
         var task = Libproc.TaskInfoDetails()
@@ -150,7 +227,7 @@ public final class LibprocDataProvider: ProcessDataProviding, Sendable {
             task = details
         }
 
-        let fdCount = Libproc.fdCount(pid)
+        let fdCount = includeFileDescriptorCounts ? Libproc.fdCount(pid) : nil
 
         var diskRead: UInt64? = nil
         var diskWritten: UInt64? = nil
@@ -168,7 +245,17 @@ public final class LibprocDataProvider: ProcessDataProviding, Sendable {
         if isSystemDaemon(ppid: ppid, uid: uid) { flags.insert(.service) }
         if !hasTaskInfo { flags.insert(.limitedTaskInfo) }
 
-        let meta = path.map { BundleMetadataCache.shared.metadata(forExecutablePath: $0) }
+        let meta: BundleMetadataCache.Metadata? = resolveBundleMetadata
+            ? path.map { BundleMetadataCache.shared.metadata(forExecutablePath: $0) }
+            : nil
+        let iconPath = resolveBundleMetadata
+            ? meta?.bundlePath
+            : path.flatMap { BundleMetadataCache.fastBundlePath(forExecutablePath: $0) }
+        let cacheEntry: PathCacheEntry? = if startSeconds > 0, let path {
+            PathCacheEntry(name: bsdName, comm: bsdComm, path: path)
+        } else {
+            nil
+        }
 
         let record = ProcessRecord(
             id: procID,
@@ -176,7 +263,7 @@ public final class LibprocDataProvider: ProcessDataProviding, Sendable {
             name: name,
             executablePath: path,
             bundleIdentifier: meta?.bundleIdentifier,
-            iconPath: meta?.bundlePath,
+            iconPath: iconPath,
             imageType: imageType(path: path, ppid: ppid, uid: uid),
             uid: uid,
             userName: Libproc.userName(for: uid),
@@ -199,10 +286,15 @@ public final class LibprocDataProvider: ProcessDataProviding, Sendable {
             flags: flags,
             startTimeDate: startDate
         )
-        return BuiltRecord(record: record, ppid: ppid)
+        return BuiltRecord(record: record, ppid: ppid, pathCacheEntry: cacheEntry)
     }
 
-    private static func buildShortRecord(pid: pid_t, myUID: uid_t) -> BuiltRecord? {
+    private static func buildShortRecord(
+        pid: pid_t,
+        myUID: uid_t,
+        includeFileDescriptorCounts: Bool,
+        resolveBundleMetadata: Bool
+    ) -> BuiltRecord? {
         guard let sbsd = Libproc.shortBsdInfo(pid) else { return nil }
 
         let procID = ProcessID(pid: pid, startTime: 0)
@@ -210,9 +302,9 @@ public final class LibprocDataProvider: ProcessDataProviding, Sendable {
         let ppid = pid_t(bitPattern: sbsd.pbsi_ppid)
 
         let path = Libproc.path(pid)
-        var name = Libproc.name(pid)
-        if name.isEmpty { name = Libproc.fixedChars(sbsd.pbsi_comm) }
+        var name = Libproc.fixedChars(sbsd.pbsi_comm)
         if name.isEmpty, let path { name = (path as NSString).lastPathComponent }
+        if name.isEmpty { name = Libproc.name(pid) }
         if name.isEmpty { name = "pid \(pid)" }
 
         var task = Libproc.TaskInfoDetails()
@@ -234,7 +326,12 @@ public final class LibprocDataProvider: ProcessDataProviding, Sendable {
         if isSystemDaemon(ppid: ppid, uid: uid) { flags.insert(.service) }
         if !hasTaskInfo { flags.insert(.limitedTaskInfo) }
 
-        let meta = path.map { BundleMetadataCache.shared.metadata(forExecutablePath: $0) }
+        let meta: BundleMetadataCache.Metadata? = resolveBundleMetadata
+            ? path.map { BundleMetadataCache.shared.metadata(forExecutablePath: $0) }
+            : nil
+        let iconPath = resolveBundleMetadata
+            ? meta?.bundlePath
+            : path.flatMap { BundleMetadataCache.fastBundlePath(forExecutablePath: $0) }
 
         let record = ProcessRecord(
             id: procID,
@@ -242,7 +339,7 @@ public final class LibprocDataProvider: ProcessDataProviding, Sendable {
             name: name,
             executablePath: path,
             bundleIdentifier: meta?.bundleIdentifier,
-            iconPath: meta?.bundlePath,
+            iconPath: iconPath,
             imageType: imageType(path: path, ppid: ppid, uid: uid),
             uid: uid,
             userName: Libproc.userName(for: uid),
@@ -257,13 +354,13 @@ public final class LibprocDataProvider: ProcessDataProviding, Sendable {
             physFootprint: physFootprint,
             pageIns: task.pageIns,
             energyNanojoules: energyNanojoules,
-            fileDescriptorCount: Libproc.fdCount(pid),
+            fileDescriptorCount: includeFileDescriptorCounts ? Libproc.fdCount(pid) : nil,
             nice: 0,
             priority: task.priority,
             flags: flags,
             startTimeDate: .distantPast
         )
-        return BuiltRecord(record: record, ppid: ppid)
+        return BuiltRecord(record: record, ppid: ppid, pathCacheEntry: nil)
     }
 
     private static func imageType(path: String?, ppid: pid_t, uid: uid_t) -> ImageType {
@@ -278,5 +375,48 @@ public final class LibprocDataProvider: ProcessDataProviding, Sendable {
 
     private static func isSystemDaemon(ppid: pid_t, uid: uid_t) -> Bool {
         ppid == 1 && uid < 500
+    }
+}
+
+/// Serializes and coalesces concurrent `snapshot()` requests while maintaining
+/// a live-PID pruned executable-path cache across consecutive samples.
+private actor SnapshotCoordinator {
+    private var inFlight: Task<ProcessSnapshot, Never>?
+    private var pathCache: [ProcessID: LibprocDataProvider.PathCacheEntry] = [:]
+
+    func snapshot(
+        interval: TimeInterval,
+        tracker: CPUDeltaTracker,
+        memoryTotal: UInt64,
+        includeFileDescriptorCounts: Bool,
+        resolveBundleMetadata: Bool
+    ) async -> ProcessSnapshot {
+        if let existing = inFlight {
+            return await existing.value
+        }
+
+        let cachedPaths = pathCache
+        let task = Task.detached(priority: .userInitiated) {
+            await LibprocDataProvider.sample(
+                interval: interval,
+                tracker: tracker,
+                memoryTotal: memoryTotal,
+                includeFileDescriptorCounts: includeFileDescriptorCounts,
+                resolveBundleMetadata: resolveBundleMetadata,
+                previousPaths: cachedPaths
+            )
+        }
+        let wrapper = Task {
+            let result = await task.value
+            self.finish(nextPaths: result.nextPaths)
+            return result.snapshot
+        }
+        inFlight = wrapper
+        return await wrapper.value
+    }
+
+    private func finish(nextPaths: [ProcessID: LibprocDataProvider.PathCacheEntry]) {
+        pathCache = nextPaths
+        inFlight = nil
     }
 }

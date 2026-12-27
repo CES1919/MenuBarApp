@@ -13,29 +13,61 @@ import ProcexpModel
 @MainActor
 public final class SparklineView: NSView {
 
-    /// Sample history, oldest → newest. Redraws on set.
+    /// Sample history, oldest → newest. Redraws on change.
     public var values: [Double] = [] {
-        didSet { needsDisplay = true }
+        didSet {
+            if !Self.samplesEqual(values, oldValue) {
+                needsDisplay = true
+            }
+        }
     }
 
     /// Upper bound used to scale samples. Values above are clamped.
     public var maxValue: Double = 100 {
-        didSet { needsDisplay = true }
+        didSet {
+            if !(maxValue == oldValue || (maxValue.isNaN && oldValue.isNaN)) {
+                needsDisplay = true
+            }
+        }
     }
 
     /// Stroke color of the line.
     public var lineColor: RGBA = RGBA(0, 200, 0) {
-        didSet { needsDisplay = true }
+        didSet {
+            if lineColor != oldValue {
+                needsDisplay = true
+            }
+        }
     }
 
     /// Fill color under the line.
     public var fillColor: RGBA = RGBA(0, 200, 0, 0.25) {
-        didSet { needsDisplay = true }
+        didSet {
+            if fillColor != oldValue {
+                needsDisplay = true
+            }
+        }
     }
 
     /// Background fill.
     public var graphBackgroundColor: RGBA = RGBA(0, 0, 0) {
-        didSet { needsDisplay = true }
+        didSet {
+            if graphBackgroundColor != oldValue {
+                needsDisplay = true
+            }
+        }
+    }
+
+    private static func samplesEqual(_ lhs: [Double], _ rhs: [Double]) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        for index in lhs.indices {
+            let a = lhs[index]
+            let b = rhs[index]
+            if !(a == b || (a.isNaN && b.isNaN)) {
+                return false
+            }
+        }
+        return true
     }
 
     public override init(frame frameRect: NSRect) {

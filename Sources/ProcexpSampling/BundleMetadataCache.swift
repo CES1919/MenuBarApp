@@ -25,6 +25,22 @@ final class BundleMetadataCache: @unchecked Sendable {
     private let lock = NSLock()
     private var cache: [String: Metadata] = [:]
 
+    /// Pure lexical `.app`/`.appex`/`.xpc` bundle-root extraction with zero disk I/O
+    /// and zero Mach-O `mmap`, avoiding hundreds of megabytes of file mapping when
+    /// only the enclosing bundle path is needed for process icons.
+    static func fastBundlePath(forExecutablePath path: String) -> String? {
+        let markers = [".app/Contents/MacOS/", ".appex/Contents/MacOS/", ".xpc/Contents/MacOS/"]
+        for marker in markers {
+            guard let range = path.range(of: marker) else { continue }
+            let suffix = String(marker.prefix { $0 != "/" })
+            return String(path[..<range.lowerBound]) + suffix
+        }
+        if let appRange = path.range(of: ".app/") {
+            return String(path[..<appRange.lowerBound]) + ".app"
+        }
+        return nil
+    }
+
     /// Bundle metadata for the given executable path. First lookup reads the
     /// enclosing bundle's `Info.plist` (or returns empty metadata for a
     /// non-bundled CLI tool); every later lookup is a cheap cache hit. Negative

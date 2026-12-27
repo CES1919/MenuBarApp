@@ -1,10 +1,64 @@
 import AppKit
+import Darwin
 import Foundation
+import ProcexpGraphs
 import ProcexpModel
-@testable import ProcExpMonitor
+import ProcexpNetwork
+import ProcexpSampling
+@testable import MenuBarApp
 
 enum RegressionFailure: Error {
     case failed(String)
+}
+
+private final class CountingBatteryProvider: BatteryStatsProviding, @unchecked Sendable {
+    let hasInternalBattery: Bool
+    private let lock = NSLock()
+    private var _snapshot: BatteryInfo
+    private var _pollCount = 0
+
+    init(hasInternalBattery: Bool, snapshot: BatteryInfo) {
+        self.hasInternalBattery = hasInternalBattery
+        self._snapshot = snapshot
+    }
+
+    var pollCount: Int {
+        lock.withLock { _pollCount }
+    }
+
+    func setSnapshot(_ next: BatteryInfo) {
+        lock.withLock { _snapshot = next }
+    }
+
+    func batteryInfo() async -> BatteryInfo {
+        lock.withLock {
+            _pollCount += 1
+            return _snapshot
+        }
+    }
+}
+
+private final class RecordingSystemStatsProvider: SystemStatsProviding, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _lastOptions: SystemStatsOptions?
+
+    var lastOptions: SystemStatsOptions? {
+        lock.withLock { _lastOptions }
+    }
+
+    func stats() async -> SystemStats {
+        await stats(options: .all)
+    }
+
+    func stats(options: SystemStatsOptions) async -> SystemStats {
+        lock.withLock { _lastOptions = options }
+        return SystemStats(
+            cpuTotalPercent: 12.0,
+            perCoreCPUPercent: [12.0],
+            memoryUsed: 4 * 1024 * 1024 * 1024,
+            memoryTotal: 16 * 1024 * 1024 * 1024
+        )
+    }
 }
 
 private struct StubBatteryProvider: BatteryStatsProviding {
@@ -23,12 +77,17 @@ struct MonitorAppRegression {
         _ = NSApplication.shared
 
         try verifyMetricMetadata()
+        try verifyHistoryRingCircularBuffer()
+        try verifyNetworkLoopbackFilterAndSocketSummary()
         try verifyBatterySemanticsAndHysteresis()
         try verifyProcessRateAndRanking()
+        try await verifySamplingCoalescingAndCaching()
+        try await verifyBackgroundBatteryThrottlingAndUnusedMetrics()
         try await verifyMonitorModel()
         try verifySettingsPersistenceAndMigration()
         try verifyLaunchAgentPlist()
         try verifyActivityMonitorResolution()
+        try verifyHistoryGraphRedrawDeduplication()
         try verifyCompositeImageRendering()
 
         print("MonitorAppRegression passed")
@@ -340,11 +399,19 @@ struct MonitorAppRegression {
         try assert(!model.latestProcessSnapshot.processes.isEmpty, "latestProcessSnapshot should be populated")
         let liveCPURanking = model.rankingResult(for: .cpu)
         try assert(!liveCPURanking.items.isEmpty, "Live CPU ranking should list processes")
+
+        model.beginPopoverSession()
+        model.busiestProcess = MonitorTopConsumer(name: "TestWorker", value: 82.5)
+        model.endPopoverSession()
+        try assert(!model.isPopoverOpen, "endPopoverSession should mark popover closed")
+        try assert(!model.busiestProcess.isValid, "endPopoverSession must clear stale busiestProcess")
+        try assert(model.latestProcessSnapshot.processes.isEmpty, "endPopoverSession must release cached process snapshot")
+        try assert(model.processDiskRates.isEmpty && model.processPowerWatts.isEmpty, "endPopoverSession must clear derived process rates")
     }
 
     @MainActor
     private static func verifySettingsPersistenceAndMigration() throws {
-        let suiteName = "com.sysinternals.procexpmac.monitor-regression.\(UUID().uuidString)"
+        let suiteName = "com.menubarapp.monitor-regression.\(UUID().uuidString)"
         guard let defaults = UserDefaults(suiteName: suiteName) else {
             throw RegressionFailure.failed("Failed to create isolated UserDefaults suite")
         }
@@ -399,7 +466,7 @@ struct MonitorAppRegression {
     }
 
     private static func verifyLaunchAgentPlist() throws {
-        let xml = MonitorLaunchAgent.renderPlist(executablePath: "/Applications/ProcExpMonitor.app/Contents/MacOS/ProcExpMonitor")
+        let xml = MonitorLaunchAgent.renderPlist(executablePath: "/Applications/MenuBarApp.app/Contents/MacOS/MenuBarApp")
         guard let data = xml.data(using: .utf8) else {
             throw RegressionFailure.failed("LaunchAgent plist is not UTF-8")
         }
@@ -408,11 +475,197 @@ struct MonitorAppRegression {
             throw RegressionFailure.failed("LaunchAgent plist root is not a dictionary")
         }
         try assert(dict["Label"] as? String == MonitorLaunchAgent.label, "Label mismatch")
+        try assert(dict["Label"] as? String == "com.menubarapp.monitor", "Expected MenuBarApp LaunchAgent label")
         try assert(dict["RunAtLoad"] as? Bool == true, "RunAtLoad must be true")
-        try assert(dict["KeepAlive"] as? Bool == true, "KeepAlive must be true")
+        let keepAlive = dict["KeepAlive"] as? [String: Any]
         try assert(
-            (dict["ProgramArguments"] as? [String])?.first == "/Applications/ProcExpMonitor.app/Contents/MacOS/ProcExpMonitor",
+            keepAlive?["SuccessfulExit"] as? Bool == false,
+            "KeepAlive must set SuccessfulExit=false so crash restarts work without blocking intentional Quit"
+        )
+        try assert(
+            (dict["ProgramArguments"] as? [String])?.first == "/Applications/MenuBarApp.app/Contents/MacOS/MenuBarApp",
             "ProgramArguments mismatch"
+        )
+        try assert(
+            dict["ProcessType"] as? String == "Standard",
+            "ProcessType should be Standard to allow energy-friendly scheduling"
+        )
+    }
+
+    private static func verifyHistoryRingCircularBuffer() throws {
+        var ring = HistoryRing<Int>(capacity: 3)
+        try assert(ring.isEmpty && ring.latest == nil && ring.values.isEmpty, "Empty ring mismatch")
+        try assert(ring.suffix(2).isEmpty, "Empty suffix mismatch")
+
+        ring.append(10)
+        ring.append(20)
+        try assert(ring.values == [10, 20] && ring.latest == 20, "Partial ring mismatch")
+        try assert(ring.suffix(1) == [20] && ring.suffix(5) == [10, 20], "Partial ring suffix mismatch")
+
+        ring.append(30)
+        try assert(ring.values == [10, 20, 30] && ring.latest == 30, "Exact-capacity ring mismatch")
+
+        ring.append(40)
+        ring.append(50)
+        try assert(ring.count == 3, "Wrapped ring count must stay capped at capacity")
+        try assert(ring.values == [30, 40, 50], "Wrapped ring ordering mismatch: \(ring.values)")
+        try assert(ring.latest == 50, "Wrapped ring latest mismatch")
+        try assert(ring.suffix(2) == [40, 50], "Wrapped ring suffix(2) mismatch: \(ring.suffix(2))")
+        try assert(ring.suffix(3) == [30, 40, 50], "Wrapped ring suffix(3) mismatch")
+
+        ring.removeAll()
+        try assert(ring.isEmpty && ring.latest == nil && ring.values.isEmpty, "removeAll did not reset ring")
+    }
+
+    private static func verifyNetworkLoopbackFilterAndSocketSummary() throws {
+        try assert(
+            !SystemStatsProvider.shouldCountNetworkInterface(flags: Int32(IFF_UP | IFF_LOOPBACK | IFF_RUNNING)),
+            "Loopback interface lo0 must be excluded from external network throughput"
+        )
+        try assert(
+            SystemStatsProvider.shouldCountNetworkInterface(flags: Int32(IFF_UP | IFF_RUNNING)),
+            "Non-loopback active interface must be counted"
+        )
+    }
+
+    private static func verifySamplingCoalescingAndCaching() async throws {
+        let provider = LibprocDataProvider()
+        async let first = provider.snapshot()
+        async let concurrentSecond = provider.snapshot()
+        let (snapA, snapB) = await (first, concurrentSecond)
+        try assert(snapA.processes.count > 10, "Expected live processes from coalesced snapshot")
+        try assert(snapA.timestamp == snapB.timestamp, "Concurrent snapshots should coalesce onto in-flight scan")
+
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        if let me = snapA.processes.values.first(where: { $0.id.pid == myPID }) {
+            try assert(me.userName != nil && !(me.userName?.isEmpty ?? true), "Current process userName should resolve via getpwuid_r cache")
+            try assert(me.fileDescriptorCount == nil, "Default sampling should skip per-PID FD table walks")
+            try assert(me.version == nil && me.companyName == nil, "Default fast sampling should skip Mach-O/plist metadata parsing")
+        }
+        let appProcesses = snapA.processes.values.filter { ($0.executablePath ?? "").contains(".app/Contents/MacOS/") }
+        if let sampleApp = appProcesses.first {
+            try assert(
+                sampleApp.iconPath?.hasSuffix(".app") == true,
+                "Fast lexical bundle path extraction should still populate .app iconPath"
+            )
+        }
+
+        // Second pass exercises the live-PID executable path cache and >5ms CPU delta window.
+        try? await Task.sleep(for: .milliseconds(30))
+        let snapC = await provider.snapshot()
+        try assert(snapC.processes.count > 10, "Cached second snapshot must remain populated")
+
+        let net = NetworkProvider()
+        let myID = ProcessID(pid: myPID, startTime: 0)
+        let fullSockets = (try? await net.sockets(of: myID)) ?? []
+        let summary = await net.socketSummary(of: myID)
+        try assert((summary?.totalCount ?? 0) == fullSockets.count, "Fast socketSummary totalCount must match full sockets()")
+    }
+
+    @MainActor
+    private static func verifyBackgroundBatteryThrottlingAndUnusedMetrics() async throws {
+        let battery = CountingBatteryProvider(
+            hasInternalBattery: true,
+            snapshot: BatteryInfo(isPresent: true, chargePercent: 75, powerState: .discharging, batteryWatts: 9.5)
+        )
+        let sys = RecordingSystemStatsProvider()
+        let model = MonitorModel(
+            settingsEnabled: false,
+            systemStats: sys,
+            batteryStats: battery
+        )
+        // Only enable CPU & Memory across both Menu Bar and Popover to verify unused metrics are skipped.
+        model.metrics = [.cpu, .memory]
+        model.summaryMetrics = [.cpu, .memory]
+
+        await model.sampleOnce(includeProcesses: false)
+        try assert(battery.pollCount == 1, "First closed sample must poll battery once")
+        try assert(sys.lastOptions == [.cpu, .memory], "Unused disk/network/swap must be skipped in SystemStatsOptions")
+
+        // Second immediate closed sample should reuse cached battery without hitting powerd/IOKit.
+        await model.sampleOnce(includeProcesses: false)
+        try assert(battery.pollCount == 1, "Background battery poll must be throttled within 20s window")
+        try assert(model.batteryHistory.values == [75, 75], "Throttled battery ticks must keep history ring aligned")
+
+        // Event-driven RunLoop notification must bypass throttling immediately.
+        battery.setSnapshot(BatteryInfo(isPresent: true, chargePercent: 76, powerState: .charging, batteryWatts: 32.0))
+        await model.refreshBatteryImmediately()
+        try assert(battery.pollCount == 2, "refreshBatteryImmediately must bypass throttle")
+        try assert(model.batteryInfo.powerState == .charging, "Battery state must update immediately on power event")
+
+        // Open Popover must poll battery live for real-time watt telemetry.
+        model.isPopoverOpen = true
+        await model.sampleOnce(includeProcesses: false)
+        try assert(battery.pollCount == 3, "Open Popover must poll live battery telemetry on every tick")
+        model.isPopoverOpen = false
+
+        // Popover-only metric (disk in summaryMetrics, absent from menu bar metrics)
+        // must poll on tick 1 and reuse cached value on immediate tick 2 while closed.
+        model.metrics = [.cpu, .memory]
+        model.summaryMetrics = [.cpu, .memory, .disk]
+        model.isPopoverOpen = false
+        model.paused = true
+        model.suspendForDisplayOrSleep()
+        try assert(model.isDisplayOrSystemSuspended, "suspendForDisplayOrSleep must mark suspended")
+        model.resumeFromDisplayOrSleep()
+        try assert(!model.isDisplayOrSystemSuspended, "resumeFromDisplayOrSleep must clear suspended state")
+        model.paused = false
+        await model.sampleOnce(includeProcesses: false)
+        try assert(
+            sys.lastOptions?.contains(.disk) == true,
+            "First closed tick should sample Popover-only disk metric"
+        )
+        await model.sampleOnce(includeProcesses: false)
+        try assert(
+            sys.lastOptions?.contains(.disk) == false,
+            "Immediate second closed tick must throttle Popover-only disk metric within 4s window"
+        )
+
+        // Low Power Mode adaptive interval & timer coalescing tolerance.
+        model.refreshInterval = 1.0
+        model.isLowPowerModeActive = false
+        try assert(abs(model.effectiveSamplingInterval - 1.0) < 0.001, "Normal mode should keep 1s interval")
+        try assert(model.effectiveTimerTolerance >= 0.2, "Idle timer tolerance should allow coalescing")
+
+        model.isLowPowerModeActive = true
+        try assert(abs(model.effectiveSamplingInterval - 2.0) < 0.001, "Low Power Mode should relax 1s interval to 2s while idle")
+        model.isPopoverOpen = true
+        try assert(abs(model.effectiveSamplingInterval - 1.0) < 0.001, "Open Popover must restore full 1s responsiveness even in Low Power Mode")
+        try assert(model.effectiveTimerTolerance <= 0.1, "Open Popover should use tight timer tolerance")
+        model.isPopoverOpen = false
+        model.isLowPowerModeActive = false
+    }
+
+    @MainActor
+    private static func verifyHistoryGraphRedrawDeduplication() throws {
+        let frame = NSRect(x: 0, y: 0, width: 120, height: 60)
+        let window = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        let graph = HistoryGraphView(frame: frame)
+        window.contentView = graph
+        graph.layoutSubtreeIfNeeded()
+
+        graph.series = [[10.0, .nan, 25.0]]
+        graph.maxValue = .nan
+        graph.displayIfNeeded()
+        graph.layer?.displayIfNeeded()
+        try assert(
+            !graph.needsDisplay && (graph.layer?.needsDisplay() != true),
+            "displayIfNeeded should clear initial dirty flag"
+        )
+
+        // Re-assigning identical data containing NaNs must not dirty the view/layer during hover updates.
+        graph.series = [[10.0, .nan, 25.0]]
+        graph.maxValue = .nan
+        graph.showGrid = true
+        try assert(
+            !graph.needsDisplay && (graph.layer?.needsDisplay() != true),
+            "Identical NaN-containing series should not mark HistoryGraphView dirty"
+        )
+
+        graph.series = [[10.0, .nan, 26.0]]
+        try assert(
+            graph.needsDisplay || (graph.layer?.needsDisplay() == true),
+            "Changed series sample must mark HistoryGraphView dirty"
         )
     }
 

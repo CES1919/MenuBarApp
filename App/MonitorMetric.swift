@@ -1,7 +1,7 @@
 //
 //  MonitorMetric.swift
 //  Metric definitions, formatting, and display styles for the standalone
-//  ProcExpMonitor menu-bar agent.
+//  MenuBarApp menu-bar agent.
 //
 
 import AppKit
@@ -117,8 +117,8 @@ enum MonitorMetric: String, CaseIterable, Identifiable, Sendable {
 
     var consumerUnit: MonitorGraphUnit {
         switch self {
-        case .memory, .disk, .io: return .bytes
-        case .network: return .bytesPerSecond
+        case .memory: return .bytes
+        case .disk, .io, .network: return .bytesPerSecond
         case .battery: return .watts
         case .cpu, .swap, .gpu: return .percent
         }
@@ -127,7 +127,7 @@ enum MonitorMetric: String, CaseIterable, Identifiable, Sendable {
     var consumerLabel: String {
         switch self {
         case .memory: return "Largest Physical Footprint"
-        case .disk, .io: return "Largest Cumulative Process I/O"
+        case .disk, .io: return "Top Disk I/O"
         case .battery: return "Top Power"
         default: return "Top"
         }
@@ -170,6 +170,19 @@ enum MonitorMetric: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    @MainActor func recentValues(in model: MonitorModel, limit: Int) -> [Double] {
+        switch self {
+        case .cpu: return model.cpuHistory.suffix(limit)
+        case .memory: return model.memoryHistory.suffix(limit)
+        case .swap: return model.swapHistory.suffix(limit)
+        case .io: return model.ioHistory.suffix(limit)
+        case .disk: return model.diskHistory.suffix(limit)
+        case .network: return model.networkHistory.suffix(limit)
+        case .gpu: return model.gpuHistory.suffix(limit)
+        case .battery: return model.batteryHistory.suffix(limit)
+        }
+    }
+
     @MainActor func topConsumers(in model: MonitorModel) -> [MonitorTopConsumer] {
         switch self {
         case .cpu: return model.cpuTopHistory.values
@@ -183,12 +196,20 @@ enum MonitorMetric: String, CaseIterable, Identifiable, Sendable {
     }
 
     @MainActor func latestValue(in model: MonitorModel) -> Double? {
-        if self == .battery {
+        switch self {
+        case .cpu: return model.cpuHistory.latest
+        case .memory: return model.memoryHistory.latest
+        case .swap: return model.swapHistory.latest
+        case .io: return model.ioHistory.latest
+        case .disk: return model.diskHistory.latest
+        case .network: return model.networkHistory.latest
+        case .gpu: return model.gpuHistory.latest
+        case .battery:
             if model.batteryInfo.isPresent, model.batteryInfo.chargePercent.isFinite {
                 return model.batteryInfo.chargePercent
             }
+            return model.batteryHistory.latest
         }
-        return values(in: model).last
     }
 
     func maximum(for values: [Double]) -> Double {

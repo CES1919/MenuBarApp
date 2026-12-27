@@ -62,9 +62,11 @@ public struct SystemStats: Sendable, Hashable {
 }
 
 /// Fixed-capacity ring buffer used to back the history graphs. Appending past
-/// capacity discards the oldest sample. `values` returns oldest → newest.
+/// capacity overwrites the oldest slot in O(1) without shifting elements.
+/// `values` returns oldest → newest.
 public struct HistoryRing<Element: Sendable>: Sendable {
     private var storage: [Element] = []
+    private var head: Int = 0
     public let capacity: Int
 
     public init(capacity: Int) {
@@ -74,17 +76,59 @@ public struct HistoryRing<Element: Sendable>: Sendable {
     }
 
     public mutating func append(_ value: Element) {
-        storage.append(value)
-        if storage.count > capacity {
-            storage.removeFirst(storage.count - capacity)
+        if storage.count < capacity {
+            storage.append(value)
+        } else {
+            storage[head] = value
+            head = (head + 1) % capacity
         }
     }
 
     /// Samples ordered oldest → newest.
-    public var values: [Element] { storage }
+    public var values: [Element] {
+        guard head != 0, storage.count == capacity else { return storage }
+        var ordered: [Element] = []
+        ordered.reserveCapacity(capacity)
+        ordered.append(contentsOf: storage[head..<capacity])
+        ordered.append(contentsOf: storage[0..<head])
+        return ordered
+    }
+
+    /// Returns up to the newest `maxCount` samples ordered oldest → newest
+    /// without materializing the full ring.
+    public func suffix(_ maxCount: Int) -> [Element] {
+        let n = Swift.min(Swift.max(0, maxCount), storage.count)
+        guard n > 0 else { return [] }
+        if head == 0 || storage.count < capacity {
+            return Array(storage.suffix(n))
+        }
+        var result: [Element] = []
+        result.reserveCapacity(n)
+        let start = (head + capacity - n) % capacity
+        if start + n <= capacity {
+            result.append(contentsOf: storage[start..<(start + n)])
+        } else {
+            let firstPart = capacity - start
+            result.append(contentsOf: storage[start..<capacity])
+            result.append(contentsOf: storage[0..<(n - firstPart)])
+        }
+        return result
+    }
+
     public var count: Int { storage.count }
     public var isEmpty: Bool { storage.isEmpty }
-    public var latest: Element? { storage.last }
 
-    public mutating func removeAll() { storage.removeAll(keepingCapacity: true) }
+    public var latest: Element? {
+        guard !storage.isEmpty else { return nil }
+        if storage.count < capacity {
+            return storage.last
+        }
+        let lastIndex = (head + capacity - 1) % capacity
+        return storage[lastIndex]
+    }
+
+    public mutating func removeAll() {
+        storage.removeAll(keepingCapacity: true)
+        head = 0
+    }
 }

@@ -14,7 +14,7 @@ import IOKit
 /// Best-effort GPU statistics.
 ///
 /// Stateless value with no stored mutable state, so it is trivially `Sendable`.
-public final class GPUStatsProvider {
+public final class GPUStatsProvider: Sendable {
 
     public init() {}
 
@@ -63,12 +63,15 @@ public final class GPUStatsProvider {
     }
 
     private static func performanceStatistics(of service: io_registry_entry_t) -> [String: Any]? {
-        var props: Unmanaged<CFMutableDictionary>?
-        guard IORegistryEntryCreateCFProperties(service, &props, kCFAllocatorDefault, 0) == KERN_SUCCESS,
-              let dict = props?.takeRetainedValue() as? [String: Any] else {
+        guard let prop = IORegistryEntryCreateCFProperty(
+            service,
+            "PerformanceStatistics" as CFString,
+            kCFAllocatorDefault,
+            0
+        )?.takeRetainedValue() else {
             return nil
         }
-        return dict["PerformanceStatistics"] as? [String: Any]
+        return prop as? [String: Any]
     }
 
     /// Pull a utilization percentage out of a PerformanceStatistics dictionary.

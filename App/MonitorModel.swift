@@ -1,9 +1,10 @@
 //
 //  MonitorModel.swift
 //  Lightweight observable state, sampling loop, settings persistence, and
-//  user LaunchAgent lifecycle for ProcExpMonitor.
+//  user LaunchAgent lifecycle for MenuBarApp.
 //
 
+import AppKit
 import Darwin
 import Foundation
 import Observation
@@ -45,12 +46,15 @@ final class MonitorModel {
     var processSocketCounts: [ProcessID: ProcessSocketSummary]? = nil
     private var rateTracker = ProcessRateTracker()
     private var socketScanInFlight = false
+    private var socketScanTask: Task<Void, Never>?
 
     /// Currently expanded chart metric in the Popover showing ranked processes.
     var activeRankingMetric: MonitorMetric? = nil {
         didSet {
             if activeRankingMetric == .network {
                 scheduleSocketScanIfNeeded()
+            } else {
+                cancelSocketScan()
             }
         }
     }
@@ -107,6 +111,8 @@ final class MonitorModel {
     // Runtime state.
     var paused: Bool = false
     var isPopoverOpen: Bool = false
+    var isDisplayOrSystemSuspended: Bool = false
+    var isLowPowerModeActive: Bool = ProcessInfo.processInfo.isLowPowerModeEnabled
     var launchAtLoginEnabled: Bool = false
 
     // Providers.
@@ -116,10 +122,26 @@ final class MonitorModel {
     private let processProvider: any ProcessDataProviding
     private let networkProvider: any NetworkProviding
     private var powerObserver: BatteryPowerNotificationObserver?
+    private var wakeObserver: NSObjectProtocol?
+    private var sleepObserver: NSObjectProtocol?
+    private var screenSleepObserver: NSObjectProtocol?
+    private var screenWakeObserver: NSObjectProtocol?
+    private var screenLockObserver: NSObjectProtocol?
+    private var screenUnlockObserver: NSObjectProtocol?
+    private var lowPowerObserver: NSObjectProtocol?
+
+    static let backgroundBatteryRefreshInterval: TimeInterval = 20.0
+    static let popoverOnlyBackgroundRefreshInterval: TimeInterval = 4.0
 
     private var samplingTask: Task<Void, Never>?
     private var popoverPrimeTask: Task<Void, Never>?
     private var streamGeneration = 0
+    private var lastBatteryPollUptime: TimeInterval?
+    private var lastPopoverOnlyPollUptime: TimeInterval?
+    private var lastCachedSwap: UInt64?
+    private var lastCachedDiskRate: UInt64?
+    private var lastCachedNetworkRate: UInt64?
+    private var lastCachedGPUPercent: Double?
 
     init(
         settingsEnabled: Bool = true,
@@ -149,21 +171,40 @@ final class MonitorModel {
         }
     }
 
+    var effectiveSamplingInterval: TimeInterval {
+        let base = max(0.25, refreshInterval)
+        if !isPopoverOpen && isLowPowerModeActive && base < 2.0 {
+            return max(base * 2.0, 2.0)
+        }
+        return base
+    }
+
+    var effectiveTimerTolerance: TimeInterval {
+        let interval = effectiveSamplingInterval
+        if isPopoverOpen {
+            return min(interval * 0.1, 0.1)
+        }
+        let fraction = isLowPowerModeActive ? 0.35 : 0.25
+        return min(interval * fraction, 0.5)
+    }
+
     func start() {
         stop()
         ensurePowerObserver()
-        guard !paused else { return }
+        ensureSystemLifecycleObservers()
+        guard !paused, !isDisplayOrSystemSuspended else { return }
 
         streamGeneration += 1
         let generation = streamGeneration
-        let interval = max(0.25, refreshInterval)
 
         samplingTask = Task { [weak self] in
             guard let self else { return }
             while !Task.isCancelled, self.streamGeneration == generation {
                 await self.sampleOnce(includeProcesses: self.isPopoverOpen)
                 if Task.isCancelled || self.streamGeneration != generation { break }
-                try? await Task.sleep(for: .seconds(interval))
+                let sleepInterval = self.effectiveSamplingInterval
+                let sleepTolerance = self.effectiveTimerTolerance
+                try? await Task.sleep(for: .seconds(sleepInterval), tolerance: .seconds(sleepTolerance))
             }
         }
     }
@@ -174,6 +215,26 @@ final class MonitorModel {
         samplingTask = nil
         popoverPrimeTask?.cancel()
         popoverPrimeTask = nil
+    }
+
+    func suspendForDisplayOrSleep() {
+        guard !isDisplayOrSystemSuspended else { return }
+        isDisplayOrSystemSuspended = true
+        stop()
+    }
+
+    func resumeFromDisplayOrSleep() {
+        guard isDisplayOrSystemSuspended else { return }
+        isDisplayOrSystemSuspended = false
+        lastBatteryPollUptime = nil
+        lastPopoverOnlyPollUptime = nil
+        if !paused {
+            start()
+        } else if hasBattery {
+            Task { [weak self] in
+                await self?.refreshBatteryImmediately()
+            }
+        }
     }
 
     func togglePause() {
@@ -190,13 +251,17 @@ final class MonitorModel {
     /// without waiting for a long polling interval.
     func beginPopoverSession() {
         isPopoverOpen = true
+        lastBatteryPollUptime = nil
+        lastPopoverOnlyPollUptime = nil
         rateTracker.reset()
         processDiskRates = [:]
         processPowerWatts = [:]
         popoverPrimeTask?.cancel()
         popoverPrimeTask = Task { [weak self] in
             guard let self else { return }
+            async let batteryRefresh: Void = self.hasBattery ? self.refreshBatteryImmediately() : ()
             await self.sampleProcessesOnly()
+            _ = await batteryRefresh
             try? await Task.sleep(for: .milliseconds(180))
             guard !Task.isCancelled, self.isPopoverOpen else { return }
             await self.sampleProcessesOnly()
@@ -207,8 +272,13 @@ final class MonitorModel {
         isPopoverOpen = false
         popoverPrimeTask?.cancel()
         popoverPrimeTask = nil
+        cancelSocketScan()
         activeRankingMetric = nil
         processSocketCounts = nil
+        latestProcessSnapshot = .empty
+        processDiskRates = [:]
+        processPowerWatts = [:]
+        busiestProcess = .none
         rateTracker.reset()
     }
 
@@ -231,19 +301,138 @@ final class MonitorModel {
         )
     }
 
-    func sampleOnce(includeProcesses: Bool = false) async {
-        async let statsTask = systemStats.stats()
-        async let gpuTask = gpuStats.systemGPUPercent()
-        async let batteryTask = batteryStats.batteryInfo()
-        let stats = await statsTask
-        let gpuPercent = await gpuTask
-        let battery = await batteryTask
+    private func computeSamplingPlan(now: TimeInterval) -> (
+        statsOptions: SystemStatsOptions,
+        pollGPU: Bool,
+        pollBattery: Bool,
+        polledPopoverOnly: Bool,
+        reuseSwap: Bool,
+        reuseDisk: Bool,
+        reuseNetwork: Bool,
+        reuseGPU: Bool
+    ) {
+        let menuSet = Set(metrics)
+        let summarySet = Set(summaryMetrics)
+        let tracked = menuSet.union(summarySet)
 
-        let processSnapshot: ProcessSnapshot?
-        if includeProcesses {
-            processSnapshot = await processProvider.snapshot()
+        let shouldPollPopoverOnly: Bool
+        if isPopoverOpen {
+            shouldPollPopoverOnly = true
+        } else if let last = lastPopoverOnlyPollUptime {
+            shouldPollPopoverOnly = (now - last) >= Self.popoverOnlyBackgroundRefreshInterval
         } else {
-            processSnapshot = nil
+            shouldPollPopoverOnly = true
+        }
+
+        func shouldPoll(_ metricNeeded: Bool, inMenuBar: Bool) -> (poll: Bool, reuse: Bool) {
+            guard metricNeeded else { return (false, false) }
+            if inMenuBar || shouldPollPopoverOnly {
+                return (true, false)
+            }
+            return (false, true)
+        }
+
+        let swapPlan = shouldPoll(tracked.contains(.swap), inMenuBar: menuSet.contains(.swap))
+        let diskNeeded = tracked.contains(.disk) || tracked.contains(.io)
+        let diskInMenu = menuSet.contains(.disk) || menuSet.contains(.io)
+        let diskPlan = shouldPoll(diskNeeded, inMenuBar: diskInMenu)
+
+        let netNeeded = tracked.contains(.network) || tracked.contains(.io)
+        let netInMenu = menuSet.contains(.network) || menuSet.contains(.io)
+        let netPlan = shouldPoll(netNeeded, inMenuBar: netInMenu)
+
+        let gpuPlan = shouldPoll(tracked.contains(.gpu), inMenuBar: menuSet.contains(.gpu))
+
+        var options: SystemStatsOptions = [.cpu, .memory]
+        if swapPlan.poll { options.insert(.swap) }
+        if diskPlan.poll { options.insert(.disk) }
+        if netPlan.poll { options.insert(.network) }
+
+        let pollBattery: Bool
+        if !hasBattery {
+            pollBattery = (lastBatteryPollUptime == nil)
+        } else if isPopoverOpen {
+            pollBattery = true
+        } else if let last = lastBatteryPollUptime {
+            pollBattery = (now - last) >= Self.backgroundBatteryRefreshInterval
+        } else {
+            pollBattery = true
+        }
+
+        return (
+            statsOptions: options,
+            pollGPU: gpuPlan.poll,
+            pollBattery: pollBattery,
+            polledPopoverOnly: shouldPollPopoverOnly,
+            reuseSwap: swapPlan.reuse,
+            reuseDisk: diskPlan.reuse,
+            reuseNetwork: netPlan.reuse,
+            reuseGPU: gpuPlan.reuse
+        )
+    }
+
+    func sampleOnce(includeProcesses: Bool = false) async {
+        let now = ProcessInfo.processInfo.systemUptime
+        let plan = computeSamplingPlan(now: now)
+        let cachedBattery = batteryInfo
+        let sysProvider = systemStats
+        let gpuProvider = gpuStats
+        let batProvider = batteryStats
+        let procProvider = processProvider
+        let priority: TaskPriority = (isPopoverOpen || includeProcesses) ? .userInitiated : .utility
+
+        // Run kernel/IOKit polling off MainActor at `.utility` QoS while idle so
+        // Apple Silicon schedules background ticks on low-wattage E-cores.
+        let collected = await Task.detached(priority: priority) { () -> (SystemStats, Double?, BatteryInfo, ProcessSnapshot?) in
+            async let statsTask = sysProvider.stats(options: plan.statsOptions)
+            async let gpuTask: Double? = plan.pollGPU ? gpuProvider.systemGPUPercent() : nil
+            async let batteryTask: BatteryInfo = plan.pollBattery ? batProvider.batteryInfo() : cachedBattery
+            let stats = await statsTask
+            let gpuPercent = await gpuTask
+            let battery = await batteryTask
+            let processSnapshot: ProcessSnapshot? = includeProcesses ? await procProvider.snapshot() : nil
+            return (stats, gpuPercent, battery, processSnapshot)
+        }.value
+
+        var stats = collected.0
+        var gpuPercent = collected.1
+        let battery = collected.2
+        let processSnapshot = collected.3
+
+        let completedAt = ProcessInfo.processInfo.systemUptime
+        if plan.pollBattery {
+            lastBatteryPollUptime = completedAt
+        }
+        if plan.polledPopoverOnly {
+            lastPopoverOnlyPollUptime = completedAt
+        }
+
+        // Update or reuse cached values for Popover-only metrics polled on the slower cadence.
+        if plan.statsOptions.contains(.swap) {
+            lastCachedSwap = stats.unavailableMetrics.contains(.swap) ? nil : stats.swapUsed
+        } else if plan.reuseSwap, let cachedSwap = lastCachedSwap {
+            stats.swapUsed = cachedSwap
+            stats.unavailableMetrics.remove(.swap)
+        }
+
+        if plan.statsOptions.contains(.disk) {
+            lastCachedDiskRate = stats.unavailableMetrics.contains(.disk) ? nil : stats.diskBytesPerSec
+        } else if plan.reuseDisk, let cachedDisk = lastCachedDiskRate {
+            stats.diskBytesPerSec = cachedDisk
+            stats.unavailableMetrics.remove(.disk)
+        }
+
+        if plan.statsOptions.contains(.network) {
+            lastCachedNetworkRate = stats.unavailableMetrics.contains(.network) ? nil : stats.networkBytesPerSec
+        } else if plan.reuseNetwork, let cachedNet = lastCachedNetworkRate {
+            stats.networkBytesPerSec = cachedNet
+            stats.unavailableMetrics.remove(.network)
+        }
+
+        if plan.pollGPU {
+            lastCachedGPUPercent = gpuPercent
+        } else if plan.reuseGPU {
+            gpuPercent = lastCachedGPUPercent
         }
 
         appendSample(
@@ -264,8 +453,14 @@ final class MonitorModel {
 
     /// Immediately refreshes battery/charging state on `IOPowerSources` RunLoop push events.
     func refreshBatteryImmediately() async {
-        let latestBattery = await batteryStats.batteryInfo()
-        batteryInfo = latestBattery
+        let provider = batteryStats
+        let latestBattery = await Task.detached(priority: .utility) {
+            await provider.batteryInfo()
+        }.value
+        lastBatteryPollUptime = ProcessInfo.processInfo.systemUptime
+        if batteryInfo != latestBattery {
+            batteryInfo = latestBattery
+        }
         let pct = latestBattery.isPresent ? latestBattery.chargePercent : .nan
         updateLoadLevel(for: .battery, value: pct.isFinite ? pct : nil)
     }
@@ -280,6 +475,97 @@ final class MonitorModel {
         }
     }
 
+    private func ensureSystemLifecycleObservers() {
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        if sleepObserver == nil {
+            sleepObserver = wsCenter.addObserver(
+                forName: NSWorkspace.willSleepNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.suspendForDisplayOrSleep()
+                }
+            }
+        }
+        if wakeObserver == nil {
+            wakeObserver = wsCenter.addObserver(
+                forName: NSWorkspace.didWakeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.resumeFromDisplayOrSleep()
+                }
+            }
+        }
+        if screenSleepObserver == nil {
+            screenSleepObserver = wsCenter.addObserver(
+                forName: NSWorkspace.screensDidSleepNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.suspendForDisplayOrSleep()
+                }
+            }
+        }
+        if screenWakeObserver == nil {
+            screenWakeObserver = wsCenter.addObserver(
+                forName: NSWorkspace.screensDidWakeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.resumeFromDisplayOrSleep()
+                }
+            }
+        }
+
+        let distCenter = DistributedNotificationCenter.default()
+        if screenLockObserver == nil {
+            screenLockObserver = distCenter.addObserver(
+                forName: Notification.Name("com.apple.screenIsLocked"),
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.suspendForDisplayOrSleep()
+                }
+            }
+        }
+        if screenUnlockObserver == nil {
+            screenUnlockObserver = distCenter.addObserver(
+                forName: Notification.Name("com.apple.screenIsUnlocked"),
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.resumeFromDisplayOrSleep()
+                }
+            }
+        }
+
+        if lowPowerObserver == nil {
+            lowPowerObserver = NotificationCenter.default.addObserver(
+                forName: Notification.Name.NSProcessInfoPowerStateDidChange,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let active = ProcessInfo.processInfo.isLowPowerModeEnabled
+                    if self.isLowPowerModeActive != active {
+                        self.isLowPowerModeActive = active
+                    }
+                    if self.hasBattery {
+                        await self.refreshBatteryImmediately()
+                    }
+                }
+            }
+        }
+    }
+
     private func appendSample(
         stats: SystemStats,
         gpuPercent: Double?,
@@ -290,7 +576,9 @@ final class MonitorModel {
             stats.unavailableMetrics.contains(metric) ? .nan : raw
         }
 
-        batteryInfo = battery
+        if batteryInfo != battery {
+            batteryInfo = battery
+        }
         let batteryPct = battery.isPresent && battery.chargePercent.isFinite ? battery.chargePercent : .nan
 
         systemHistoryTimestamps.append(Date())
@@ -352,11 +640,9 @@ final class MonitorModel {
             if memBytes > mem.value {
                 mem = MonitorTopConsumer(name: record.name, value: memBytes)
             }
-            let ioBytes = record.diskBytesRead.flatMap { read in
-                record.diskBytesWritten.map { Double(read) + Double($0) }
-            } ?? 0
-            if ioBytes > io.value {
-                io = MonitorTopConsumer(name: record.name, value: ioBytes)
+            let diskRate = processDiskRates[record.id] ?? 0
+            if diskRate > io.value {
+                io = MonitorTopConsumer(name: record.name, value: diskRate)
             }
             let netBytes = Double(record.networkBytesPerSec ?? 0)
             if netBytes > net.value {
@@ -383,6 +669,12 @@ final class MonitorModel {
         }
     }
 
+    private func cancelSocketScan() {
+        socketScanTask?.cancel()
+        socketScanTask = nil
+        socketScanInFlight = false
+    }
+
     private func scheduleSocketScanIfNeeded() {
         guard !socketScanInFlight else { return }
         let ids = Array(latestProcessSnapshot.processes.keys)
@@ -390,23 +682,20 @@ final class MonitorModel {
         socketScanInFlight = true
         let provider = networkProvider
 
-        Task.detached(priority: .utility) { [weak self] in
+        socketScanTask = Task.detached(priority: .utility) { [weak self] in
             var counts: [ProcessID: ProcessSocketSummary] = [:]
             for id in ids {
-                if let sockets = try? await provider.sockets(of: id), !sockets.isEmpty {
-                    let active = sockets.reduce(0) { acc, sock in
-                        let isActive = sock.state == "ESTABLISHED"
-                            || (sock.proto == .udp4 && sock.remotePort != 0)
-                            || (sock.proto == .udp6 && sock.remotePort != 0)
-                        return acc + (isActive ? 1 : 0)
-                    }
-                    counts[id] = ProcessSocketSummary(activeCount: active, totalCount: sockets.count)
+                if Task.isCancelled { return }
+                if let summary = await provider.socketSummary(of: id), summary.totalCount > 0 {
+                    counts[id] = summary
                 }
             }
+            if Task.isCancelled { return }
             let snapshotCounts = counts
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.socketScanInFlight = false
+                self.socketScanTask = nil
                 if self.activeRankingMetric == .network {
                     self.processSocketCounts = snapshotCounts
                 }
@@ -497,7 +786,7 @@ final class MonitorModel {
         do {
             if enabled {
                 guard let executablePath = Bundle.main.executablePath, !executablePath.isEmpty else {
-                    return (false, "Unable to determine the ProcExpMonitor executable path.")
+                    return (false, "Unable to determine the MenuBarApp executable path.")
                 }
                 try MonitorLaunchAgent.install(executablePath: executablePath)
                 return (true, "Launch at Login enabled via LaunchAgent.")
@@ -511,7 +800,8 @@ final class MonitorModel {
     }
 
     private func updateLoadLevel(for metric: MonitorMetric, value: Double?) {
-        if let next = metric.loadLevel(for: value, previous: loadLevels[metric]) {
+        if let next = metric.loadLevel(for: value, previous: loadLevels[metric]),
+           loadLevels[metric] != next {
             loadLevels[metric] = next
         }
     }
@@ -595,7 +885,7 @@ enum MonitorSettingsStore {
 // MARK: - User LaunchAgent
 
 enum MonitorLaunchAgent {
-    static let label = "com.sysinternals.procexpmac.monitor"
+    static let label = "com.menubarapp.monitor"
 
     static var plistURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -619,9 +909,12 @@ enum MonitorLaunchAgent {
             <key>RunAtLoad</key>
             <true/>
             <key>KeepAlive</key>
-            <true/>
+            <dict>
+                <key>SuccessfulExit</key>
+                <false/>
+            </dict>
             <key>ProcessType</key>
-            <string>Interactive</string>
+            <string>Standard</string>
         </dict>
         </plist>
         """

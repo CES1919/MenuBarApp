@@ -61,6 +61,63 @@ public final class NetworkProvider: NetworkProviding {
         return results
     }
 
+    /// Fast allocation-free IPv4/IPv6 socket counter for Popover network rankings.
+    /// Avoids `inet_ntop` string formatting and `SocketInfo` array allocations.
+    public func socketSummary(of id: ProcessID) async -> ProcessSocketSummary? {
+        let pid = id.pid
+        let listSize = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+        guard listSize > 0 else { return nil }
+
+        let stride = MemoryLayout<proc_fdinfo>.stride
+        let capacity = Int(listSize) / stride
+        guard capacity > 0 else { return nil }
+
+        var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: capacity)
+        let used = fds.withUnsafeMutableBytes { raw -> Int32 in
+            proc_pidinfo(pid, PROC_PIDLISTFDS, 0, raw.baseAddress, Int32(raw.count))
+        }
+        guard used > 0 else { return nil }
+
+        let actualCount = min(capacity, Int(used) / stride)
+        var totalIP = 0
+        var activeIP = 0
+        var sock = socket_fdinfo()
+        let want = Int32(MemoryLayout<socket_fdinfo>.stride)
+        let minGot = Int32(MemoryLayout<socket_info>.size)
+        let ipMask = UInt8(INI_IPV4) | UInt8(INI_IPV6)
+
+        for index in 0..<actualCount {
+            let entry = fds[index]
+            guard entry.proc_fdtype == UInt32(PROX_FDTYPE_SOCKET) else { continue }
+            let got = withUnsafeMutablePointer(to: &sock) { ptr -> Int32 in
+                proc_pidfdinfo(pid, entry.proc_fd, PROC_PIDFDSOCKETINFO, ptr, want)
+            }
+            guard got >= minGot else { continue }
+
+            let psi = sock.psi
+            switch Int(psi.soi_kind) {
+            case Int(SOCKINFO_TCP):
+                let tcp = psi.soi_proto.pri_tcp
+                guard (tcp.tcpsi_ini.insi_vflag & ipMask) != 0 else { continue }
+                totalIP += 1
+                if tcp.tcpsi_state == 4 { // ESTABLISHED
+                    activeIP += 1
+                }
+            case Int(SOCKINFO_IN):
+                let ini = psi.soi_proto.pri_in
+                guard (ini.insi_vflag & ipMask) != 0 else { continue }
+                totalIP += 1
+                if Self.hostPort(ini.insi_fport) != 0 {
+                    activeIP += 1
+                }
+            default:
+                continue
+            }
+        }
+
+        return totalIP > 0 ? ProcessSocketSummary(activeCount: activeIP, totalCount: totalIP) : nil
+    }
+
     /// Decode a single socket fd into a `SocketInfo`, or `nil` if it is not an
     /// IPv4/IPv6 TCP/UDP endpoint or the query failed.
     private static func socketInfo(pid: Int32, fd: Int32) -> SocketInfo? {

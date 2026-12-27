@@ -4,23 +4,23 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-LABEL="com.sysinternals.procexpmac.monitor"
-INSTALL_APP="/Applications/ProcExpMonitor.app"
-EXECUTABLE="$INSTALL_APP/Contents/MacOS/ProcExpMonitor"
+LABEL="com.menubarapp.monitor"
+INSTALL_APP="/Applications/MenuBarApp.app"
+EXECUTABLE="$INSTALL_APP/Contents/MacOS/MenuBarApp"
 AGENTS_DIR="$HOME/Library/LaunchAgents"
 PLIST_PATH="$AGENTS_DIR/$LABEL.plist"
 DOMAIN="gui/$(id -u)"
 
 bash "$REPO_ROOT/Scripts/build_menubar_app.sh"
 
-echo "==> Stopping existing ProcExpMonitor (if any)"
+echo "==> Stopping existing MenuBarApp (if any)"
 launchctl bootout "$DOMAIN" "$PLIST_PATH" 2>/dev/null || true
-pkill -x ProcExpMonitor 2>/dev/null || true
+pkill -x MenuBarApp 2>/dev/null || true
 sleep 0.5
 
 echo "==> Installing $INSTALL_APP"
 rm -rf "$INSTALL_APP"
-ditto "$REPO_ROOT/build/ProcExpMonitor.app" "$INSTALL_APP"
+ditto "$REPO_ROOT/build/MenuBarApp.app" "$INSTALL_APP"
 codesign --verify --strict --verbose=2 "$INSTALL_APP"
 
 echo "==> Installing LaunchAgent at $PLIST_PATH"
@@ -39,9 +39,12 @@ cat > "$PLIST_PATH" <<PLIST
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
-    <true/>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
     <key>ProcessType</key>
-    <string>Interactive</string>
+    <string>Standard</string>
 </dict>
 </plist>
 PLIST

@@ -112,7 +112,7 @@ private actor SystemStatsDeltaState {
             return 0
         }
         let dt = now - prevTime
-        guard dt > 0 else { return 0 }
+        guard dt > 0, dt <= 60.0 else { return 0 }
         // Counters are monotonically increasing; guard against wraparound/reset.
         let deltaBytes = totalBytes >= prevBytes ? (totalBytes - prevBytes) : 0
         return UInt64(Double(deltaBytes) / dt)
@@ -131,39 +131,74 @@ public final class SystemStatsProvider: SystemStatsProviding {
     public init() {}
 
     public func stats() async -> SystemStats {
-        var unavailable: Set<SystemStats.Metric> = [.gpu]
-        let cpuTicks = Self.readPerCoreCPUTicks()
-        if cpuTicks.isEmpty { unavailable.insert(.cpu) }
-        let (cpuTotal, perCore) = await state.updateCPU(cpuTicks)
+        await stats(options: .all)
+    }
 
-        let memory = Self.readMemory()
-        if memory == nil { unavailable.insert(.memory) }
-        let mem = memory ?? MemorySample()
-        let swap = Self.readSwapUsed()
-        if swap == nil { unavailable.insert(.swap) }
+    public func stats(options: SystemStatsOptions) async -> SystemStats {
+        var unavailable: Set<SystemStats.Metric> = [.gpu]
+
+        let cpuTotal: Double
+        let perCore: [Double]
+        if options.contains(.cpu) {
+            let cpuTicks = Self.readPerCoreCPUTicks()
+            if cpuTicks.isEmpty { unavailable.insert(.cpu) }
+            (cpuTotal, perCore) = await state.updateCPU(cpuTicks)
+        } else {
+            unavailable.insert(.cpu)
+            cpuTotal = 0
+            perCore = []
+        }
+
+        let mem: MemorySample
+        if options.contains(.memory) {
+            let memory = Self.readMemory()
+            if memory == nil { unavailable.insert(.memory) }
+            mem = memory ?? MemorySample()
+        } else {
+            unavailable.insert(.memory)
+            mem = MemorySample()
+        }
+
+        let swap: UInt64?
+        if options.contains(.swap) {
+            swap = Self.readSwapUsed()
+            if swap == nil { unavailable.insert(.swap) }
+        } else {
+            unavailable.insert(.swap)
+            swap = nil
+        }
 
         let now = ProcessInfo.processInfo.systemUptime
-        let netTotal = Self.readTotalNetworkBytes()
+
         let netRate: UInt64
-        if let netTotal {
-            netRate = await state.updateNetwork(
-                totalBytes: netTotal.bytes,
-                now: now,
-                identity: netTotal.identity
-            )
+        if options.contains(.network) {
+            if let netTotal = Self.readTotalNetworkBytes() {
+                netRate = await state.updateNetwork(
+                    totalBytes: netTotal.bytes,
+                    now: now,
+                    identity: netTotal.identity
+                )
+            } else {
+                netRate = 0
+                _ = await state.updateNetwork(totalBytes: nil, now: now)
+                unavailable.insert(.network)
+            }
         } else {
             netRate = 0
-            _ = await state.updateNetwork(totalBytes: nil, now: now)
             unavailable.insert(.network)
         }
 
-        let diskTotal = Self.readTotalDiskBytes()
         let diskRate: UInt64
-        if let diskTotal {
-            diskRate = await state.updateDisk(totalBytes: diskTotal.bytes, now: now, identity: diskTotal.identity)
+        if options.contains(.disk) {
+            if let diskTotal = Self.readTotalDiskBytes() {
+                diskRate = await state.updateDisk(totalBytes: diskTotal.bytes, now: now, identity: diskTotal.identity)
+            } else {
+                diskRate = 0
+                _ = await state.updateDisk(totalBytes: nil, now: now)
+                unavailable.insert(.disk)
+            }
         } else {
             diskRate = 0
-            _ = await state.updateDisk(totalBytes: nil, now: now)
             unavailable.insert(.disk)
         }
 
@@ -231,6 +266,9 @@ public final class SystemStatsProvider: SystemStatsProviding {
 
     // MARK: Memory
 
+    private static let cachedPhysicalMemory: UInt64 = readPhysicalMemory()
+    private static let cachedPageSize: UInt64? = readPageSize()
+
     private struct MemorySample {
         var used: UInt64 = 0
         var total: UInt64 = 0
@@ -240,9 +278,9 @@ public final class SystemStatsProvider: SystemStatsProviding {
 
     private static func readMemory() -> MemorySample? {
         var sample = MemorySample()
-        sample.total = readPhysicalMemory()
+        sample.total = cachedPhysicalMemory
 
-        guard sample.total > 0, let pageSize = readPageSize() else { return nil }
+        guard sample.total > 0, let pageSize = cachedPageSize else { return nil }
 
         var vmStats = vm_statistics64_data_t()
         var count = mach_msg_type_number_t(
@@ -315,7 +353,13 @@ public final class SystemStatsProvider: SystemStatsProviding {
 
     // MARK: Network
 
-    /// Sums cumulative ibytes+obytes across all interfaces via NET_RT_IFLIST2.
+    /// Excludes loopback (`lo0`) interfaces so localhost IPC does not inflate
+    /// external network throughput by 2x (`ibytes + obytes`).
+    public static func shouldCountNetworkInterface(flags: Int32) -> Bool {
+        (Int64(flags) & Int64(IFF_LOOPBACK)) == 0
+    }
+
+    /// Sums cumulative ibytes+obytes across all non-loopback interfaces via NET_RT_IFLIST2.
     /// Returns nil if the interface list cannot be read.
     private static func readTotalNetworkBytes() -> CounterReading? {
         var mib: [Int32] = [CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0]
@@ -343,9 +387,11 @@ public final class SystemStatsProvider: SystemStatsProviding {
                 if hdrPtr.pointee.ifm_type == RTM_IFINFO2 {
                     let if2Ptr = base.advanced(by: offset)
                         .assumingMemoryBound(to: if_msghdr2.self)
-                    let data = if2Ptr.pointee.ifm_data
-                    total &+= UInt64(data.ifi_ibytes) &+ UInt64(data.ifi_obytes)
-                    identity.append(String(if2Ptr.pointee.ifm_index))
+                    if shouldCountNetworkInterface(flags: Int32(truncatingIfNeeded: if2Ptr.pointee.ifm_flags)) {
+                        let data = if2Ptr.pointee.ifm_data
+                        total &+= UInt64(data.ifi_ibytes) &+ UInt64(data.ifi_obytes)
+                        identity.append(String(if2Ptr.pointee.ifm_index))
+                    }
                 }
                 offset += msgLen
             }
@@ -392,10 +438,15 @@ public final class SystemStatsProvider: SystemStatsProviding {
     }
 
     private static func registryStatistics(of service: io_registry_entry_t) -> [String: Any]? {
-        var props: Unmanaged<CFMutableDictionary>?
-        guard IORegistryEntryCreateCFProperties(service, &props, kCFAllocatorDefault, 0) == KERN_SUCCESS,
-              let dict = props?.takeRetainedValue() as? [String: Any] else { return nil }
-        return dict["Statistics"] as? [String: Any]
+        guard let prop = IORegistryEntryCreateCFProperty(
+            service,
+            "Statistics" as CFString,
+            kCFAllocatorDefault,
+            0
+        )?.takeRetainedValue() else {
+            return nil
+        }
+        return prop as? [String: Any]
     }
 
     private static func diskBytes(from stats: [String: Any]) -> UInt64? {

@@ -23,7 +23,7 @@ enum Libproc {
         let product = absoluteTime.multipliedFullWidth(by: UInt64(timebase.numer))
         let denominator = UInt64(timebase.denom)
         guard product.high < denominator else {
-            Logger(subsystem: "com.sysinternals.procexpmac.monitor", category: "Sampling")
+            Logger(subsystem: "com.menubarapp.monitor", category: "Sampling")
                 .error("Invalid kernel CPU duration: \(absoluteTime)")
             return nil
         }
@@ -175,7 +175,46 @@ enum Libproc {
     }
 
     static func userName(for uid: uid_t) -> String? {
-        guard let pw = getpwuid(uid), let namePtr = pw.pointee.pw_name else { return nil }
+        UserNameCache.shared.userName(for: uid)
+    }
+}
+
+/// Thread-safe `UID -> username` cache backed by reentrant `getpwuid_r`.
+private final class UserNameCache: @unchecked Sendable {
+    static let shared = UserNameCache()
+
+    private let lock = NSLock()
+    private var cache: [uid_t: String?] = [:]
+
+    func userName(for uid: uid_t) -> String? {
+        lock.lock()
+        if let cached = cache[uid] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        let resolved = Self.resolve(uid: uid)
+
+        lock.lock()
+        if cache.count >= 512 {
+            cache.removeAll(keepingCapacity: true)
+        }
+        cache[uid] = resolved
+        lock.unlock()
+        return resolved
+    }
+
+    private static func resolve(uid: uid_t) -> String? {
+        let suggested = Int(sysconf(_SC_GETPW_R_SIZE_MAX))
+        let bufLen = suggested > 0 ? suggested : 1024
+        var buffer = [CChar](repeating: 0, count: bufLen)
+        var pwd = passwd()
+        var resultPtr: UnsafeMutablePointer<passwd>?
+        let rc = getpwuid_r(uid, &pwd, &buffer, buffer.count, &resultPtr)
+        guard rc == 0, let resultPtr, let namePtr = resultPtr.pointee.pw_name else {
+            return nil
+        }
         return String(cString: namePtr)
     }
 }

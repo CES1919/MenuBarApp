@@ -16,39 +16,87 @@ import ProcexpModel
 @MainActor
 public final class HistoryGraphView: NSView {
 
-    /// One or two data series, oldest → newest. Redraws on set.
+    /// One or two data series, oldest → newest. Redraws on change.
     public var series: [[Double]] = [] {
-        didSet { needsDisplay = true }
+        didSet {
+            if !Self.seriesEqual(series, oldValue) {
+                needsDisplay = true
+            }
+        }
     }
 
     /// Stroke/fill color per series (index-matched to `series`).
     public var seriesColors: [RGBA] = [RGBA(0, 200, 0), RGBA(200, 0, 0)] {
-        didSet { needsDisplay = true }
+        didSet {
+            if seriesColors != oldValue {
+                needsDisplay = true
+            }
+        }
     }
 
     /// Upper bound used to scale all series. Values above are clamped.
     public var maxValue: Double = 100 {
-        didSet { needsDisplay = true }
+        didSet {
+            if !Self.scalarEqual(maxValue, oldValue) {
+                needsDisplay = true
+            }
+        }
     }
 
     /// Grid line color.
     public var gridColor: RGBA = RGBA(0, 80, 0) {
-        didSet { needsDisplay = true }
+        didSet {
+            if gridColor != oldValue {
+                needsDisplay = true
+            }
+        }
     }
 
     /// Background fill.
     public var graphBackgroundColor: RGBA = RGBA(0, 0, 0) {
-        didSet { needsDisplay = true }
+        didSet {
+            if graphBackgroundColor != oldValue {
+                needsDisplay = true
+            }
+        }
     }
 
     /// Toggle the grid overlay.
     public var showGrid: Bool = true {
-        didSet { needsDisplay = true }
+        didSet {
+            if showGrid != oldValue {
+                needsDisplay = true
+            }
+        }
     }
 
     /// Number of horizontal/vertical grid divisions.
     public var gridDivisions: Int = 4 {
-        didSet { needsDisplay = true }
+        didSet {
+            if gridDivisions != oldValue {
+                needsDisplay = true
+            }
+        }
+    }
+
+    private static func scalarEqual(_ lhs: Double, _ rhs: Double) -> Bool {
+        lhs == rhs || (lhs.isNaN && rhs.isNaN)
+    }
+
+    private static func samplesEqual(_ lhs: [Double], _ rhs: [Double]) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        for index in lhs.indices where !scalarEqual(lhs[index], rhs[index]) {
+            return false
+        }
+        return true
+    }
+
+    private static func seriesEqual(_ lhs: [[Double]], _ rhs: [[Double]]) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        for index in lhs.indices where !samplesEqual(lhs[index], rhs[index]) {
+            return false
+        }
+        return true
     }
 
     public override init(frame frameRect: NSRect) {
